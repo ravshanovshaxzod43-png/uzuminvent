@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Uzum Ревизор ПВЗ
 // @namespace    https://dp.uzum.uz/
-// @version      1.8.9
-// @description  Ревизия склада ПВЗ Uzum Market: проверка ID точки, потоварная инвентаризация, приёмка, возвраты, пересорт, партнёрские заказы (SX/RX), время работы, история и Excel-акт
+// @version      2.0.0
+// @description  Ревизия склада ПВЗ Uzum Market v2: авто-определение ПВЗ и ID точки, потоварная инвентаризация, приёмка, возвраты, пересорт, партнёрские заказы (SX/RX), поиск товара в WMS по SKU, отдельная страница приёмки без заказа, история и Excel-акт
 // @author       Хожиев Сухроб
 // @match        https://dp.uzum.uz/*
 // @icon         https://dp.uzum.uz/favicon.ico
@@ -16,48 +16,73 @@
   if (window.__uzumInvLoaded) return;
   window.__uzumInvLoaded = true;
 
-  const VERSION = '1.8.9';
+  const VERSION = '2.0.0';
   const API = 'https://api-wms.uzum.uz/de/delivery-point';
   const API_V3 = 'https://api-wms.uzum.uz/de/v3/delivery-point';
+  const API_SKU = 'https://api-wms.uzum.uz/or/sku/basic';
+  const API_DELIVERED = 'https://api-wms.uzum.uz/de/v2/order/sku/search/delivered';
+  const API_ACCEPTANCE = 'https://api-wms.uzum.uz/de/v2/order/sku/search/acceptance';
   const HISTORY_KEY = 'uzum_inventory_history';
-  const HISTORY_LIMIT = 100;
+  const SETTINGS_KEY = 'uzum_inventory_settings';
   const NO_CELL = 'БЕЗ_ЯЧЕЙКИ';
   const BTN_GAP = 40;
   const RING_R = 32;
   const RING_C = 2 * Math.PI * RING_R;
-  let IDLE_LIMIT_MS = 2 * 60 * 1000;
-  const SETTINGS_KEY = 'uzum_inventory_settings';
+  const DELIVERED_PAGE = 500;
+  const DELIVERED_TTL = 90 * 1000;
   const DPKEY_RE = /^[A-Za-z0-9_-]{1,40}$/;
-  const jwtRegex = /eyJ[a-zA-Z0-9_-]{25,}\.eyJ[a-zA-Z0-9_-]{25,}\.[a-zA-Z0-9_-]{25,}/g;
+  const DP_IN_URL_RE = /[?&](?:deliveryPointKey|dpKey)=([A-Za-z0-9_-]{1,40})/;
+  const DP_IN_TEXT_RE = /"(?:deliveryPointKey|dpKey)"\s*:\s*"?([A-Za-z0-9_-]{1,40})"?/g;
+  const PVZ_RE = /\b([A-Za-zА-Яа-яЁё]{2,8}-\d{1,4})\b/;
   const PARTNER_RE = /^(SX|RX)(?![A-Z])/i;
+  const PARTNER_FULL_RE = /^(SX|RX)\d{4,}[A-Z0-9-]*$/i;
+  const jwtRegex = /eyJ[a-zA-Z0-9_-]{25,}\.eyJ[a-zA-Z0-9_-]{25,}\.[a-zA-Z0-9_-]{25,}/g;
 
-  // ---------------------------------------------------------------- telegram
-  // Token sozlamalarda kiritiladi. Chat ID lar qat'iy belgilangan.
+  // Telegram: token sozlamalarda kiritiladi, chat ID lar qat'iy belgilangan
   const TG_BOT_PREFIX = '9289308469:';
   const TG_TOKEN_RE = /^9289308469:[A-Za-z0-9_-]{20,}$/;
   const TG_CHAT_RE = /^-?\d{3,}$/;
   const TG_CHAT_IDS = ['2120794630', '1719740611'];
-  const getTgToken = () => String(getSettings().tgToken || '').trim();
-  const getTgChats = () => TG_CHAT_IDS.slice();
 
   // ---------------------------------------------------------------- settings
-  // Har bir funksiya sozlamalar bo'limidan yoqilib/o'chiriladi.
   const SETTINGS_DEFAULTS = {
     sound: true,          // skaner ovozlari
-    tgToken: '',          // Telegram bot tokeni (9289308469:... bilan boshlanadi)
+    volume: 80,           // ovoz balandligi, 0-100
+    tgToken: '',          // Telegram bot tokeni
+    autoDownload: true,   // saqlashda Excel avtomatik yuklansin
     autoFocus: true,      // skaner maydonini avtomatik fokus
-    idleMinutes: 2,       // tanaffus chegarasi (daqiqa), ish vaqti uchun
+    idleMinutes: 2,       // tanaffus chegarasi (daqiqa)
     lang: 'auto',         // auto | ru | uz
-    hotkeys: true         // Ctrl+Z — oxirgi skanni bekor qilish
+    hotkeys: true,        // Ctrl+Z — oxirgi skanni bekor qilish
+    autoLookup: true,     // ro'yxatda yo'q kodni WMS da qidirish
+    showImages: true,     // tovar rasmini ko'rsatish
+    fontSize: 'normal',   // normal | large
+    compact: false,       // ixcham ko'rinish
+    historyLimit: 100,    // arxivda saqlanadigan ревизиялар soni
+    confirmReset: true    // yangi ревизия oldidan tasdiqlash
   };
   const SETTINGS_META = {
     sound: { type: 'bool' },
+    volume: { type: 'num', min: 0, max: 100 },
     tgToken: { type: 'str' },
+    autoDownload: { type: 'bool' },
     autoFocus: { type: 'bool' },
     idleMinutes: { type: 'num', min: 1, max: 10 },
     lang: { type: 'enum', values: ['auto', 'ru', 'uz'] },
-    hotkeys: { type: 'bool' }
+    hotkeys: { type: 'bool' },
+    autoLookup: { type: 'bool' },
+    showImages: { type: 'bool' },
+    fontSize: { type: 'enum', values: ['normal', 'large'] },
+    compact: { type: 'bool' },
+    historyLimit: { type: 'num', min: 20, max: 300 },
+    confirmReset: { type: 'bool' }
   };
+
+  let S = { ...SETTINGS_DEFAULTS };
+  let LANG = 'ru';
+  let LANG_PREF = 'auto';
+  let lastLocaleAt = 0;
+  let IDLE_LIMIT_MS = 2 * 60 * 1000;
 
   function getSettings() {
     let saved = {};
@@ -76,11 +101,15 @@
   function setSetting(key, value) {
     const meta = SETTINGS_META[key];
     if (!meta) return;
-    let v = value;
+    let v;
     if (meta.type === 'bool') v = !!value;
-    if (meta.type === 'str') v = String(value == null ? '' : value).trim();
-    if (meta.type === 'num') v = Math.min(meta.max, Math.max(meta.min, Number(value) || SETTINGS_DEFAULTS[key]));
-    if (meta.type === 'enum' && !meta.values.includes(value)) v = SETTINGS_DEFAULTS[key];
+    else if (meta.type === 'str') v = String(value == null ? '' : value).trim();
+    else if (meta.type === 'num') {
+      const n = Number(value);
+      v = Number.isFinite(n) ? Math.min(meta.max, Math.max(meta.min, Math.round(n))) : SETTINGS_DEFAULTS[key];
+    } else {
+      v = meta.values.includes(value) ? value : SETTINGS_DEFAULTS[key];
+    }
     const all = getSettings();
     all[key] = v;
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(all)); } catch (e) {}
@@ -89,550 +118,704 @@
 
   // Sozlamalarni ishlayotgan kodga qo'llash
   function applySettings() {
-    const s = getSettings();
-    IDLE_LIMIT_MS = s.idleMinutes * 60 * 1000;
-    SOUND_ON = !!s.sound;
-    AUTO_FOCUS = !!s.autoFocus;
-    LANG_PREF = s.lang;
-    HOTKEYS_ON = !!s.hotkeys;
+    S = getSettings();
+    IDLE_LIMIT_MS = S.idleMinutes * 60 * 1000;
+    LANG_PREF = S.lang;
+    applyModalClasses();
   }
-  let SOUND_ON = true;
-  let AUTO_FOCUS = true;
-  let LANG_PREF = 'auto';
-  let HOTKEYS_ON = true;
-  applySettings();
 
-  // ---------------------------------------------------------------- i18n
-  const I18N = {
-    ru: {
-      appName: 'Ревизор ПВЗ',
-      navNew: 'Новая ревизия',
-      navHist: 'История ревизий',
-      navSet: 'Настройки',
-      setTitle: 'Настройки',
-      setSub: 'Включайте функции и настраивайте их под себя. Изменения сохраняются автоматически.',
-      setSound: 'Звуки сканера',
-      setSoundD: 'Звуковые сигналы при каждом скане',
-      setTg: 'Отчёт в Telegram',
-      setTgD: 'Отправлять итог ревизии в Telegram при сохранении',
-      setFocus: 'Автофокус сканера',
-      setFocusD: 'Возвращать курсор в поле ввода после клика по странице',
-      setIdle: 'Порог простоя (мин)',
-      setIdleD: 'Пауза дольше этого значения не учитывается в рабочем времени',
-      setLang: 'Язык интерфейса',
-      setLangD: 'Авто — определяется по языку сайта',
-      langAuto: 'Авто',
-      setReset: 'Сбросить настройки',
-      setResetOk: 'Настройки сброшены к значениям по умолчанию.',
-      setSaved: 'Сохранено ✓',
-      setOn: 'Вкл',
-      setOff: 'Выкл',
-      setHot: 'Горячие клавиши',
-      setHotD: 'Ctrl+Z — отменить последний скан (на экране сканирования)',
-      setTgTok: 'Telegram bot токен',
-      setTgTokD: 'Обязателен. Начинается с 9289308469: — без него ревизию не начать',
-      tgNeedToken: '⚠️ Введите Telegram bot токен в Настройках. Без токена ревизия не начинается.',
-      tgBadToken: p => `⚠️ Неверный токен. Он должен начинаться с ${p}`,
-      tgTokenFormatOk: 'Формат токена верный',
-      tgNeedChat: '⚠️ Не заданы Telegram ID чатов для отчёта.',
-      tgBadChat: '⚠️ Неверный ID чата. Допустимы только цифры (можно с «-» в начале).',
-      tgCheckFail: '⚠️ Токен не прошёл проверку в Telegram (getMe). Проверьте токен и подключение.',
-      tgSentFail: (s, n) => `⚠️ Отчёт в Telegram отправлен не полностью: ${s} из ${n}. Отправьте Excel вручную.`,
-      close: 'Закрыть',
-      stepParams: 'Параметры',
-      stepScan: 'Сканирование',
-      stepReport: 'Итоги',
-      setupTitle: 'Параметры ревизии',
-      setupHint: 'Проверьте ПВЗ и ID точки, затем выгрузите остатки.',
-      scanTitle: pvz => `Сканирование · ${pvz}`,
-      scanSub: 'Сначала отсканируйте ячейку, затем товары на ней.',
-      reportTitle: pvz => `Итоги ревизии · ${pvz}`,
-      reportSub: 'Сводка по всем позициям и рекомендации по каждой.',
-      histTitle: 'Архив ревизий',
-      histSub: 'Ревизии, сохранённые в этом браузере.',
-      pvz: 'ПВЗ',
-      dpKeyLabel: 'ID точки (dpKey)',
-      issueLabel: 'Заказов к выдаче',
-      ordersFromPage: 'Берётся со страницы «Заказы клиентов».',
-      loadBtn: 'Выгрузить остатки и начать',
-      loadingBtn: 'Проверка...',
-      statOrders: 'Заказов к выдаче',
-      statPlan: 'Товаров по плану',
-      statScanned: 'Отсканировано',
-      barLabel: (f, tot) => `Найдено ${f} из ${tot} шт`,
-      timerLabel: 'Ish vaqti',
-      cellActive: 'Активная ячейка',
-      cellPlaceholder: 'Отсканируйте ячейку',
-      lastBarcode: 'Последний код',
-      scanPlaceholder: 'Сканируйте код или введите вручную и нажмите Enter',
-      hintNeedCell: 'Сначала отсканируйте штрихкод ячейки',
-      hintScanItems: 'Сканируйте товары на этой полке',
-      undo: 'Отменить скан',
-      restartBtn: 'Новая ревизия',
-      restartConfirm: 'Текущая ревизия будет сброшена. Продолжить?',
-      cellItems: 'Учтено в текущей ячейке',
-      finish: 'Итоги ревизии',
-      emptyCell: 'Ячейка пуста. Сканируйте заказы на этой полке.',
-      colOrderBarcode: 'Заказ / Код',
-      colQty: 'Кол-во',
-      badgeAcc: 'В ПРИЁМКЕ',
-      badgeRet: 'ВОЗВРАТ',
-      badgeForeign: 'ЧУЖОЙ ПВЗ',
-      badgeBank: 'UZUM BANK',
-      badgePartner: 'ПАРТНЁР',
-      orderLabel: n => `Заказ №${n}`,
-      pcs: n => `${n} шт`,
-      cellWord: 'ячейка',
-      msgNeedCell: '⚠️ Сначала отсканируйте штрихкод ячейки (полки)!',
-      msgAlreadyFull: pid => `ℹ️ Заказ №${pid} уже учтён полностью.`,
-      msgAccepted: (pid, name) => `✓ Заказ №${pid} (${name}) принят.`,
-      msgSearching: '🔍 Проверка статуса в WMS...',
-      msgAcceptanceHint: '⚠️ В ПРИЁМКЕ. Оставить в ячейке! Завершить приёмку в WMS.',
-      msgAcceptanceDup: 'ℹ️ Эта позиция приёмки уже учтена.',
-      msgReturnHint: '🔴 ВОЗВРАТ / ОТМЕНЁН! Срочно убрать с полки и отправить на склад.',
-      msgReturnDup: 'ℹ️ Эта позиция возврата уже учтена.',
-      msgForeignHint: '⛔ Чужой товар или посылка. Не числится на этом ПВЗ — отложить в возврат!',
-      msgUndone: code => `↩️ Скан «${code}» отменён.`,
-      msgNothingToUndo: 'Нечего отменять.',
-      statusAcceptance: 'Размещён / В приёмке',
-      statusReturn: 'Завершён (к возврату)',
-      statusAcceptanceShort: 'В приёмке',
-      statusOk: 'Совпадает',
-      statusShort: 'Недостача',
-      statusMis: 'Не на полке',
-      statusBoth: 'Недостача и не на полке',
-      notFoundShort: 'Не найден',
-      errNoToken: 'Токен не найден. Обновите вкладку «Заказы» (F5) и повторите.',
-      errNoAccess: s => `Нет доступа к WMS API (${s}). Обновите страницу (F5) и повторите.`,
-      errApi: s => `Ошибка WMS API (${s}).`,
-      errNoDpKey: 'ID ПВЗ не указан. Введите ID точки (dpKey) вручную.',
-      loadAuth: 'Авторизация в WMS...',
-      loadList: k => `Выгрузка реестра заказов (dpKey: ${k})...`,
-      loadCollected: n => `Собрано заказов к выдаче: ${n}...`,
-      loadItems: (a, b) => `Загрузка состава товаров: ${a} из ${b}`,
-      confirmFailed: n => `Не удалось загрузить состав ${n} заказов (для них план принят как 1 шт).\nПродолжить ревизию?`,
-      errLoadCancelled: 'Загрузка отменена. Повторите попытку.',
-      dpChecking: 'Проверка ID точки в WMS...',
-      dpEmpty: 'ID точки (dpKey) не определён. Введите его вручную и нажмите кнопку ещё раз.',
-      dpFormat: 'ID точки может содержать только латинские буквы, цифры, «-» и «_».',
-      dpInvalid: id => `ID ${id} не подтверждён WMS. Проверьте значение или обновите страницу (F5).`,
-      dpOk: id => `ID ${id} подтверждён WMS`,
-      dpNotChecked: 'ID ещё не проверен. Нажмите «Выгрузить остатки».',
-      dpMismatch: (page, api) => `На странице «К выдаче»: ${page}, а в WMS по этому ID: ${api}. ID может быть неверным. Продолжить?`,
-      alreadySaved: 'Эта ревизия уже сохранена. Для новой нажмите «Новая ревизия».',
-      savedOk: pvz => `✓ Ревизия ПВЗ ${pvz} сохранена в базу!\nАкт доступен во вкладке «История».`,
-      saveFail: '⚠️ Не удалось сохранить ревизию в базу браузера (нет места). Акт .xlsx будет скачан.',
-      confirmDelete: 'Удалить эту ревизию из базы?',
-      histEmpty: 'В базе пока нет сохранённых ревизий. После проверки нажмите «Итоги ревизии» → «Завершить целиком».',
-      histNotFound: 'Ничего не найдено.',
-      histSearch: 'Поиск по PID или штрихкоду',
-      chipOrders: n => `Заказов ${n}`,
-      chipPlan: n => `План ${n}`,
-      chipFact: n => `Факт ${n}`,
-      chipShort: n => `Недостач ${n}`,
-      chipMis: n => `Не на полке ${n}`,
-      chipAcc: n => `Приёмка ${n}`,
-      chipRet: n => `Возвраты ${n}`,
-      chipPartner: n => `Партнёры ${n}`,
-      chipTime: (tot, act) => `Время ${tot} · работа ${act}`,
-      btnXlsx: 'Скачать .xlsx',
-      btnSave: 'Завершить целиком',
-      btnSaved: 'Сохранено ✓',
-      btnBack: 'Вернуться к сканированию',
-      deleteTitle: 'Удалить из базы',
-      metaOrders: 'Заказов',
-      metaPlan: 'По плану',
-      metaScanned: 'Отсканировано',
-      timeStart: 'Начало',
-      timeTotal: 'Общее время',
-      timeActive: 'Рабочее время',
-      timeSpeed: 'Скорость',
-      speedVal: n => `${n} шт/ч`,
-      speedNA: '—',
-      tileShort: 'Недостачи',
-      tileMis: 'Не на полке',
-      tileAcc: 'В приёмке',
-      tileRet: 'Возвраты',
-      tileSur: 'Чужие',
-      tilePartner: 'Партнёрские',
-      ofTotal: n => `из ${n}`,
-      issuesPill: n => `проблем: ${n}`,
-      secShort: 'Недостачи',
-      secMis: 'Заказы не на своей полке',
-      secAcc: 'В приёмке (не приняты полностью)',
-      secRet: 'Отменённые / возвраты',
-      secSur: 'Чужие товары / не числятся',
-      secPartner: 'Партнёрские заказы (SX / RX)',
-      pos: n => `${n} поз.`,
-      noShort: 'Недостач не обнаружено. Все клиентские заказы на месте!',
-      noMis: 'Все заказы лежат строго на своих местах.',
-      noAcc: 'Позиций в статусе приёмки на полках нет.',
-      noRet: 'Отменённых заказов на полках не обнаружено.',
-      noSur: 'Чужих товаров на складе не обнаружено.',
-      noPartner: 'Партнёрских заказов (SX / RX) в этой ревизии нет.',
-      thPid: 'Заказ (PID)',
-      thMissing: 'Не хватает',
-      thShelf: 'Полка по плану',
-      thClient: 'Клиент',
-      thQty: 'Кол-во',
-      thPlanCell: 'По плану',
-      thActualCell: 'Лежит фактически',
-      thBarcodeLoc: 'Код / Грузоместо',
-      thRec: 'Рекомендация',
-      thBarcode: 'Код',
-      thExtra: 'Лишнее кол-во',
-      thFoundAt: 'Где найден',
-      thStatus: 'Статус',
-      thPlanFact: 'План / Факт',
-      thLocation: 'Где лежит',
-      recAcc: 'Не отправлять на склад! Оставить в ячейке, провести приёмку.',
-      recRet: 'Снять с полки! Оформить отгрузку на возвратный склад.',
-      recPS: 'Товара нет на складе — проверить у партнёра.',
-      recPM: 'Переложить на полку по плану.',
-      recPB: 'Переложить на полку и проверить недостачу у партнёра.',
-      recPO: 'Замечаний нет.',
-      cellPrefix: 'ячейка ',
-      unknown: 'Не определён',
-      mgrName: 'Хожиев Сухроб',
-      noName: '—',
-      tgTitle: '📦 Ревизия ПВЗ завершена',
-      tgPvz: (p, k) => `ПВЗ: ${p} (ID: ${k})`,
-      tgDate: (d, tm) => `Дата: ${d} ${tm}`,
-      tgAuditor: a => `Ревизор: ${a}`,
-      tgOrders: n => `Заказов: ${n}`,
-      tgPlan: n => `План: ${n} шт`,
-      tgFact: n => `Факт: ${n} шт`,
-      tgTime: (tot, act) => `⏱ Время: ${tot} (рабочее: ${act})`,
-      tgShort: (c, u) => `🔴 Недостачи: ${c} поз. (-${u} шт)`,
-      tgMis: (c, u) => `🟡 Не на полке: ${c} поз. (${u} шт)`,
-      tgAcc: (c, u) => `⚠️ В приёмке: ${c} поз. (${u} шт)`,
-      tgRet: (c, u) => `🔴 Возвраты: ${c} поз. (${u} шт)`,
-      tgSur: (c, u) => `⛔ Чужие: ${c} поз. (+${u} шт)`,
-      tgPartner: (c, u) => `🤝 Партнёрские (SX/RX) с проблемой: ${c} поз. (${u} шт)`,
-      sheetName: 'Акт ревизии',
-      xTitle: 'АКТ ИНВЕНТАРИЗАЦИИ СКЛАДА ПВЗ',
-      xPvz: 'Пункт выдачи:',
-      xDate: 'Дата и время:',
-      xMgr: 'Территориальный управляющий:',
-      xAuditor: 'Ревизор:',
-      xStatus: 'Статус проверки:',
-      xStatusDone: 'Завершена целиком (сохранено в базу)',
-      xSummary: '=== ИТОГОВАЯ СВОДКА РЕВИЗИИ ===',
-      xHdrInd: 'Показатель',
-      xHdrQty: 'Количество',
-      xHdrStatus: 'Статус',
-      xSumOrders: 'Всего клиентских заказов в плане WMS:',
-      xSumPlan: 'Товаров по плану:',
-      xSumScanned: 'Всего отсканировано товаров:',
-      xSumShort: 'Чистая недостача (не найдены на складе):',
-      xSumMis: 'Заказы не на своей полке:',
-      xSumAcc: 'Заказы в приёмке (не приняты полностью):',
-      xSumRet: 'Отменённые / возвраты (к отгрузке на склад):',
-      xSumSur: 'Чужие товары (не числятся за ПВЗ):',
-      xSumPartner: 'Партнёрские заказы SX/RX с проблемой:',
-      xSumTime: 'Затраченное время (общее / рабочее):',
-      xStPlanToIssue: 'План к выдаче',
-      xStPlanPcs: 'План штук',
-      xStFact: 'Факт на складе',
-      xStShort: n => `Не хватает: -${n} шт`,
-      xStMis: n => `${n} шт требуют перемещения`,
-      xStAcc: n => `${n} шт (оставить в ячейке, провести приёмку)`,
-      xStRet: n => `${n} шт (срочно снять с полки на склад)`,
-      xStSur: n => `+${n} шт в коробку возвратов`,
-      xStPartner: n => `${n} шт с проблемой`,
-      xStTime: (act, s, e) => `Рабочее: ${act} · с ${s} до ${e}`,
-      xS1: 'РАЗДЕЛ 1. НЕДОСТАЧИ (ЗАКАЗЫ, КОТОРЫХ НЕТ НА СКЛАДЕ)',
-      xS2: 'РАЗДЕЛ 2. ЗАКАЗЫ НЕ НА СВОЕЙ ПОЛКЕ (ТОВАР НА СКЛАДЕ, НО НЕ НА ПЛАНОВОЙ ПОЛКЕ)',
-      xS3: 'РАЗДЕЛ 3. ТОВАРЫ В ПРИЁМКЕ (НЕ ПРИНЯТЫ ПОЛНОСТЬЮ — НЕ ОТПРАВЛЯТЬ НА СКЛАД!)',
-      xS4: 'РАЗДЕЛ 4. ОТМЕНЁННЫЕ ЗАКАЗЫ И ВОЗВРАТЫ (СРОЧНО УБРАТЬ С ПОЛКИ И ОТПРАВИТЬ НА СКЛАД)',
-      xS5: 'РАЗДЕЛ 5. ЧУЖИЕ ТОВАРЫ И НЕОПОЗНАННЫЕ ИЗЛИШКИ',
-      xS6: 'РАЗДЕЛ 6. ПАРТНЁРСКИЕ ЗАКАЗЫ (SX / RX) — ВСЕ ЗАКАЗЫ И ИХ СТАТУС',
-      xOkShort: '✓ Недостач не обнаружено. Все клиентские заказы на месте!',
-      xOkMis: '✓ Все найденные заказы лежат строго на своих местах.',
-      xOkAcc: '✓ Товаров в статусе незавершённой приёмки не обнаружено.',
-      xOkRet: '✓ Забытых отменённых заказов или возвратов на полках не обнаружено.',
-      xOkSur: '✓ Лишних или чужих посылок на складе не обнаружено.',
-      xOkPartner: 'Партнёрских заказов (SX / RX) в ревизии нет.',
-      xHdrS1: ['№', 'Номер заказа (PID)', 'ID в WMS', 'Код (SKU / Место)', 'Не хватает', 'Полка по плану', 'Где найден', 'Клиент', 'Телефон'],
-      xHdrS2: ['№', 'Номер заказа (PID)', 'ID в WMS', 'Код (SKU / Место)', 'Кол-во', 'Полка по плану', 'Где лежит по факту', 'Клиент', 'Действие'],
-      xHdrS3: ['№', 'Считанный код / Место', 'ID заказа', 'Кол-во', 'Полка', 'Статус в WMS', '', '', 'Рекомендуемое действие'],
-      xHdrS5: ['№', 'Считанный код', 'Кол-во', 'Где найден (полка)', 'Статус', '', '', '', 'Рекомендуемое действие'],
-      xHdrS6: ['№', 'Заказ (PID)', 'ID в WMS', 'Статус', 'План (шт)', 'Факт (шт)', 'Где лежит', 'Клиент', 'Рекомендация'],
-      xNotFound: 'НЕ НАЙДЕН',
-      xActS2: n => `Переложить в ячейку ${n}`,
-      xActS3: 'Оставить в ячейке! Завершить приёмку в WMS',
-      xActS4: 'Снять с полки! Оформить отгрузку на возвратный склад',
-      xActS5: 'Отложить в коробку возвратов',
-      xStatusRetShort: 'Завершён (отгрузка)',
-      xForeignStatus: 'Чужой ПВЗ / не числится'
-    },
+  function applyModalClasses() {
+    const m = document.getElementById('uzum-inv-modal');
+    if (!m) return;
+    m.classList.toggle('uz-large', S.fontSize === 'large');
+    m.classList.toggle('uz-compact', !!S.compact);
+  }
 
-    uz: {
-      appName: 'PVZ inventarizatsiya',
-      navNew: 'Yangi inventarizatsiya',
-      navHist: 'Inventarizatsiyalar tarixi',
-      navSet: 'Sozlamalar',
-      setTitle: 'Sozlamalar',
-      setSub: 'Funksiyalarni yoqing va o\'zingizga moslang. O\'zgarishlar avtomatik saqlanadi.',
-      setSound: 'Skaner ovozlari',
-      setSoundD: 'Har bir skanerlashda ovozli signal',
-      setTg: 'Telegram hisoboti',
-      setTgD: 'Saqlashda inventarizatsiya natijasini Telegram ga yuborish',
-      setFocus: 'Skaner avtofokusi',
-      setFocusD: 'Sahifani bosgandan keyin kursorni kiritish maydoniga qaytarish',
-      setIdle: 'Turib qolish chegarasi (daq)',
-      setIdleD: 'Bu vaqtdan uzoq pauza ish vaqtiga kiritilmaydi',
-      setLang: 'Interfeys tili',
-      setLangD: 'Avto — sayt tiliga qarab aniqlanadi',
-      langAuto: 'Avto',
-      setReset: 'Sozlamalarni tiklash',
-      setResetOk: 'Sozlamalar standart qiymatlarga qaytarildi.',
-      setSaved: 'Saqlandi ✓',
-      setOn: 'Yoqilgan',
-      setOff: 'O\'chirilgan',
-      setHot: 'Tezkor tugmalar',
-      setHotD: 'Ctrl+Z — oxirgi skanni bekor qilish (skanerlash ekranida)',
-      setTgTok: 'Telegram bot tokeni',
-      setTgTokD: 'Majburiy. 9289308469: bilan boshlanadi — bo\'lmasa revizani boshlab bo\'lmaydi',
-      tgNeedToken: '⚠️ Sozlamalarda Telegram bot tokenini kiriting. Tokensiz revizani boshlab bo\'lmaydi.',
-      tgBadToken: p => `⚠️ Token noto'g'ri. U ${p} bilan boshlanishi kerak`,
-      tgTokenFormatOk: 'Token formati to\'g\'ri',
-      tgNeedChat: '⚠️ Hisobot uchun Telegram chat ID lari belgilanmagan.',
-      tgBadChat: '⚠️ Chat ID noto\'g\'ri. Faqat raqamlar (boshida «-» bo\'lishi mumkin).',
-      tgCheckFail: '⚠️ Token Telegram tekshiruvidan o\'tmadi (getMe). Tokenni va internetni tekshiring.',
-      tgSentFail: (s, n) => `⚠️ Hisobot Telegram ga to'liq yuborilmadi: ${s} / ${n}. Excel faylni qo'lda yuboring.`,
-      close: 'Yopish',
-      stepParams: 'Parametrlar',
-      stepScan: 'Skanerlash',
-      stepReport: 'Natija',
-      setupTitle: 'Inventarizatsiya parametrlari',
-      setupHint: 'PVZ va nuqta ID sini tekshiring, so\'ng qoldiqlarni yuklang.',
-      scanTitle: pvz => `Skanerlash · ${pvz}`,
-      scanSub: 'Avval katakni skanerlang, so\'ng undagi mahsulotlarni.',
-      reportTitle: pvz => `Inventarizatsiya natijalari · ${pvz}`,
-      reportSub: 'Barcha pozitsiyalar bo\'yicha xulosa va tavsiyalar.',
-      histTitle: 'Inventarizatsiyalar arxivi',
-      histSub: 'Ushbu brauzerda saqlangan inventarizatsiyalar.',
-      pvz: 'PVZ',
-      dpKeyLabel: 'Nuqta ID (dpKey)',
-      issueLabel: 'Berishga buyurtmalar',
-      ordersFromPage: 'Sahifadagi «Mijoz buyurtmalari» bo\'limidan olinadi.',
-      loadBtn: 'Qoldiqlarni yuklab boshlash',
-      loadingBtn: 'Tekshirilmoqda...',
-      statOrders: 'Berishga buyurtmalar',
-      statPlan: 'Reja bo\'yicha mahsulotlar',
-      statScanned: 'Skanerlangan',
-      barLabel: (f, tot) => `Topildi ${f} / ${tot} dona`,
-      timerLabel: 'Ish vaqti',
-      cellActive: 'Faol katak',
-      cellPlaceholder: 'Katakni skanerlang',
-      lastBarcode: 'Oxirgi kod',
-      scanPlaceholder: 'Skanerlang yoki kodni qo\'lda kiriting va Enter bosing',
-      hintNeedCell: 'Avval katak shtrixkodini skanerlang',
-      hintScanItems: 'Ushbu javondagi mahsulotlarni skanerlang',
-      undo: 'Skanni bekor qilish',
-      restartBtn: 'Yangi inventarizatsiya',
-      restartConfirm: 'Joriy inventarizatsiya bekor qilinadi. Davom etasizmi?',
-      cellItems: 'Joriy katakda hisobga olingan',
-      finish: 'Natijalarni ko\'rish',
-      emptyCell: 'Katak bo\'sh. Ushbu javondagi buyurtmalarni skanerlang.',
-      colOrderBarcode: 'Buyurtma / Kod',
-      colQty: 'Miqdor',
-      badgeAcc: 'QABULDA',
-      badgeRet: 'QAYTARISH',
-      badgeForeign: 'BOSHQA PVZ',
-      badgeBank: 'UZUM BANK',
-      badgePartner: 'HAMKOR',
-      orderLabel: n => `Buyurtma №${n}`,
-      pcs: n => `${n} dona`,
-      cellWord: 'katak',
-      msgNeedCell: '⚠️ Avval katak (javon) shtrixkodini skanerlang!',
-      msgAlreadyFull: pid => `ℹ️ Buyurtma №${pid} to'liq hisobga olingan.`,
-      msgAccepted: (pid, name) => `✓ Buyurtma №${pid} (${name}) qabul qilindi.`,
-      msgSearching: '🔍 WMS da holat tekshirilmoqda...',
-      msgAcceptanceHint: '⚠️ QABULDA. Katakda qoldiring! WMS da qabulni yakunlang.',
-      msgAcceptanceDup: 'ℹ️ Bu qabul pozitsiyasi allaqachon hisobga olingan.',
-      msgReturnHint: '🔴 QAYTARISH / BEKOR QILINGAN! Zudlik bilan javondan olib, omborga yuboring.',
-      msgReturnDup: 'ℹ️ Bu qaytarish pozitsiyasi allaqachon hisobga olingan.',
-      msgForeignHint: '⛔ Boshqa mahsulot yoki jo\'natma. Ushbu PVZ ga tegishli emas — qaytarishga ajratib qo\'ying!',
-      msgUndone: code => `↩️ «${code}» skani bekor qilindi.`,
-      msgNothingToUndo: 'Bekor qilish uchun hech narsa yo\'q.',
-      statusAcceptance: 'Joylashtirilgan / Qabulda',
-      statusReturn: 'Yakunlangan (qaytarishga)',
-      statusAcceptanceShort: 'Qabulda',
-      statusOk: 'Mos',
-      statusShort: 'Kamomad',
-      statusMis: 'Joyida emas',
-      statusBoth: 'Kamomad va joyida emas',
-      notFoundShort: 'Topilmadi',
-      errNoToken: 'Token topilmadi. "Buyurtmalar" yorlig\'ini yangilang (F5) va qaytadan urining.',
-      errNoAccess: s => `WMS API ga kirish yo'q (${s}). Sahifani yangilang (F5) va qaytadan urining.`,
-      errApi: s => `WMS API xatosi (${s}).`,
-      errNoDpKey: 'PVZ ID kiritilmagan. Nuqta ID sini (dpKey) qo\'lda kiriting.',
-      loadAuth: 'WMS ga avtorizatsiya...',
-      loadList: k => `Buyurtmalar reestri yuklanmoqda (dpKey: ${k})...`,
-      loadCollected: n => `Berishga yig'ilgan buyurtmalar: ${n}...`,
-      loadItems: (a, b) => `Mahsulotlar tarkibi yuklanmoqda: ${a} / ${b}`,
-      confirmFailed: n => `${n} ta buyurtma tarkibini yuklab bo'lmadi (ular uchun reja 1 dona deb olindi).\nInventarizatsiyani davom ettirasizmi?`,
-      errLoadCancelled: 'Yuklash bekor qilindi. Qaytadan urining.',
-      dpChecking: 'PVZ ID WMS da tekshirilmoqda...',
-      dpEmpty: 'Nuqta ID (dpKey) aniqlanmadi. Qo\'lda kiriting va tugmani yana bosing.',
-      dpFormat: 'Nuqta ID faqat lotin harf, raqam, «-» va «_» belgilaridan iborat bo\'lishi kerak.',
-      dpInvalid: id => `ID ${id} WMS tomonidan tasdiqlanmadi. Qiymatni tekshiring yoki sahifani yangilang (F5).`,
-      dpOk: id => `ID ${id} WMS tomonidan tasdiqlandi`,
-      dpNotChecked: 'ID hali tekshirilmagan. «Qoldiqlarni yuklab boshlash» tugmasini bosing.',
-      dpMismatch: (page, api) => `Sahifadagi «Berishga»: ${page} ta, WMS da bu ID bo'yicha: ${api} ta. ID noto'g'ri bo'lishi mumkin. Davom etasizmi?`,
-      alreadySaved: 'Bu inventarizatsiya allaqachon saqlangan. Yangi inventarizatsiya uchun «Yangi inventarizatsiya» tugmasini bosing.',
-      savedOk: pvz => `✓ ${pvz} inventarizatsiyasi bazaga saqlandi!\nAkt «Tarix» bo'limida mavjud.`,
-      saveFail: '⚠️ Inventarizatsiyani brauzer bazasiga saqlab bo\'lmadi (joy yetarli emas). .xlsx akt yuklab olinadi.',
-      confirmDelete: 'Bu inventarizatsiyani bazadan o\'chirasizmi?',
-      histEmpty: 'Bazada hali saqlangan inventarizatsiyalar yo\'q. Tekshiruvdan keyin «Butunlay yakunlash» tugmasini bosing.',
-      histNotFound: 'Hech narsa topilmadi.',
-      histSearch: 'PID yoki shtrixkod bo\'yicha qidiruv',
-      chipOrders: n => `Buyurtmalar ${n}`,
-      chipPlan: n => `Reja ${n}`,
-      chipFact: n => `Fakt ${n}`,
-      chipShort: n => `Kamomad ${n}`,
-      chipMis: n => `Joyida emas ${n}`,
-      chipAcc: n => `Qabul ${n}`,
-      chipRet: n => `Qaytarish ${n}`,
-      chipPartner: n => `Hamkor ${n}`,
-      chipTime: (tot, act) => `Vaqt ${tot} · ish ${act}`,
-      btnXlsx: 'Yuklab olish .xlsx',
-      btnSave: 'Butunlay yakunlash',
-      btnSaved: 'Saqlangan ✓',
-      btnBack: 'Skanerlashga qaytish',
-      deleteTitle: 'Bazadan o\'chirish',
-      metaOrders: 'Buyurtmalar',
-      metaPlan: 'Reja bo\'yicha',
-      metaScanned: 'Skanerlangan',
-      timeStart: 'Boshlangan',
-      timeTotal: 'Umumiy vaqt',
-      timeActive: 'Ish vaqti',
-      timeSpeed: 'Tezlik',
-      speedVal: n => `${n} dona/soat`,
-      speedNA: '—',
-      tileShort: 'Kamomad',
-      tileMis: 'Joyida emas',
-      tileAcc: 'Qabulda',
-      tileRet: 'Qaytarish',
-      tileSur: 'Begona',
-      tilePartner: 'Hamkor',
-      ofTotal: n => `${n} tadan`,
-      issuesPill: n => `muammoli: ${n}`,
-      secShort: 'Kamomad',
-      secMis: 'Noto\'g\'ri javondagi buyurtmalar',
-      secAcc: 'Qabulda (to\'liq qabul qilinmagan)',
-      secRet: 'Bekor qilingan / qaytarishlar',
-      secSur: 'Begona mahsulotlar / ro\'yxatda yo\'q',
-      secPartner: 'Hamkor buyurtmalari (SX / RX)',
-      pos: n => `${n} poz.`,
-      noShort: 'Kamomad aniqlanmadi. Barcha mijoz buyurtmalari joyida!',
-      noMis: 'Barcha buyurtmalar o\'z javonlarida.',
-      noAcc: 'Javonlarda qabul holatidagi pozitsiyalar yo\'q.',
-      noRet: 'Javonlarda bekor qilingan buyurtmalar topilmadi.',
-      noSur: 'Omborda begona mahsulotlar topilmadi.',
-      noPartner: 'Ushbu inventarizatsiyada hamkor buyurtmalari (SX / RX) yo\'q.',
-      thPid: 'Buyurtma (PID)',
-      thMissing: 'Yetishmaydi',
-      thShelf: 'Reja bo\'yicha javon',
-      thClient: 'Mijoz',
-      thQty: 'Miqdor',
-      thPlanCell: 'Reja bo\'yicha',
-      thActualCell: 'Haqiqatda turibdi',
-      thBarcodeLoc: 'Kod / Joy',
-      thRec: 'Tavsiya',
-      thBarcode: 'Kod',
-      thExtra: 'Ortiqcha miqdor',
-      thFoundAt: 'Qayerda topildi',
-      thStatus: 'Holat',
-      thPlanFact: 'Reja / Fakt',
-      thLocation: 'Qayerda turibdi',
-      recAcc: 'Omborga yubormang! Katakda qoldiring, qabulni o\'tkazing.',
-      recRet: 'Javondan oling! Qaytarish omboriga jo\'nating.',
-      recPS: 'Omborda mahsulot yo\'q — hamkor bilan tekshiring.',
-      recPM: 'Rejadagi javonga qo\'ying.',
-      recPB: 'Javonga qo\'ying va hamkor bilan kamomadni tekshiring.',
-      recPO: 'Muammo yo\'q.',
-      cellPrefix: 'katak ',
-      unknown: 'Noma\'lum',
-      mgrName: 'Xojiyev Suxrob',
-      noName: '—',
-      tgTitle: '📦 PVZ inventarizatsiyasi yakunlandi',
-      tgPvz: (p, k) => `PVZ: ${p} (ID: ${k})`,
-      tgDate: (d, tm) => `Sana: ${d} ${tm}`,
-      tgAuditor: a => `Inventarizatsiya o'tkazuvchi: ${a}`,
-      tgOrders: n => `Buyurtmalar: ${n}`,
-      tgPlan: n => `Reja: ${n} dona`,
-      tgFact: n => `Fakt: ${n} dona`,
-      tgTime: (tot, act) => `⏱ Vaqt: ${tot} (ish: ${act})`,
-      tgShort: (c, u) => `🔴 Kamomad: ${c} poz. (-${u} dona)`,
-      tgMis: (c, u) => `🟡 Joyida emas: ${c} poz. (${u} dona)`,
-      tgAcc: (c, u) => `⚠️ Qabulda: ${c} poz. (${u} dona)`,
-      tgRet: (c, u) => `🔴 Qaytarishlar: ${c} poz. (${u} dona)`,
-      tgSur: (c, u) => `⛔ Begona: ${c} poz. (+${u} dona)`,
-      tgPartner: (c, u) => `🤝 Hamkor (SX/RX) muammoli: ${c} poz. (${u} dona)`,
-      sheetName: 'Inventarizatsiya akti',
-      xTitle: 'PVZ OMBOR INVENTARIZATSIYA AKTI',
-      xPvz: 'Berish punkti:',
-      xDate: 'Sana va vaqt:',
-      xMgr: 'Hududiy boshqaruvchi:',
-      xAuditor: 'Inventarizatsiya o\'tkazuvchi:',
-      xStatus: 'Tekshiruv holati:',
-      xStatusDone: 'To\'liq yakunlangan (bazaga saqlangan)',
-      xSummary: '=== INVENTARIZATSIYA UMUMIY NATIJASI ===',
-      xHdrInd: 'Ko\'rsatkich',
-      xHdrQty: 'Miqdor',
-      xHdrStatus: 'Holat',
-      xSumOrders: 'WMS rejasidagi mijoz buyurtmalari:',
-      xSumPlan: 'Reja bo\'yicha mahsulotlar:',
-      xSumScanned: 'Jami skanerlangan mahsulotlar:',
-      xSumShort: 'Sof kamomad (omborda topilmadi):',
-      xSumMis: 'Noto\'g\'ri javondagi buyurtmalar:',
-      xSumAcc: 'Qabuldagi buyurtmalar (to\'liq qabul qilinmagan):',
-      xSumRet: 'Bekor qilingan / qaytarishlar (omborga jo\'natish):',
-      xSumSur: 'Begona mahsulotlar (PVZ ga tegishli emas):',
-      xSumPartner: 'Hamkor (SX/RX) buyurtmalari muammoli:',
-      xSumTime: 'Sarflangan vaqt (umumiy / ish):',
-      xStPlanToIssue: 'Berish rejasi',
-      xStPlanPcs: 'Reja donalari',
-      xStFact: 'Ombordagi fakt',
-      xStShort: n => `Yetishmaydi: -${n} dona`,
-      xStMis: n => `${n} dona joyini o'zgartirish kerak`,
-      xStAcc: n => `${n} dona (katakda qoldiring, qabulni o'tkazing)`,
-      xStRet: n => `${n} dona (zudlik bilan javondan olib omborga)`,
-      xStSur: n => `+${n} dona qaytarish qutisiga`,
-      xStPartner: n => `${n} dona muammoli`,
-      xStTime: (act, s, e) => `Ish vaqti: ${act} · ${s} dan ${e} gacha`,
-      xS1: 'BO\'LIM 1. KAMOMAD (OMBORDA YO\'Q BUYURTMALAR)',
-      xS2: 'BO\'LIM 2. NOTO\'G\'RI JAVONDAGI BUYURTMALAR (OMBORDA, LEKIN BOSHQA JAVONDA)',
-      xS3: 'BO\'LIM 3. QABULDAGI MAHSULOTLAR (TO\'LIQ QABUL QILINMAGAN — OMBORGA YUBORMANG!)',
-      xS4: 'BO\'LIM 4. BEKOR QILINGAN BUYURTMALAR VA QAYTARISHLAR (ZUDLIK BILAN JAVONDAN OLING)',
-      xS5: 'BO\'LIM 5. BEGONA MAHSULOTLAR VA ANIQLANMAGAN ORTIQCHALAR',
-      xS6: 'BO\'LIM 6. HAMKOR BUYURTMALARI (SX / RX) — BARCHASI VA HOLATI',
-      xOkShort: '✓ Kamomad aniqlanmadi. Barcha mijoz buyurtmalari joyida!',
-      xOkMis: '✓ Topilgan buyurtmalar barchasi o\'z joyida.',
-      xOkAcc: '✓ Tugallanmagan qabul holatidagi mahsulotlar topilmadi.',
-      xOkRet: '✓ Javonlarda unutilgan bekor qilingan buyurtma yoki qaytarish topilmadi.',
-      xOkSur: '✓ Omborda ortiqcha yoki begona jo\'natmalar topilmadi.',
-      xOkPartner: 'Ushbu inventarizatsiyada hamkor buyurtmalari (SX / RX) yo\'q.',
-      xHdrS1: ['№', 'Buyurtma raqami (PID)', 'WMS ID', 'Kod (SKU / Joy)', 'Yetishmaydi', 'Reja bo\'yicha javon', 'Qayerda topildi', 'Mijoz', 'Telefon'],
-      xHdrS2: ['№', 'Buyurtma raqami (PID)', 'WMS ID', 'Kod (SKU / Joy)', 'Miqdor', 'Reja bo\'yicha javon', 'Haqiqatda qayerda', 'Mijoz', 'Harakat'],
-      xHdrS3: ['№', 'O\'qilgan kod / Joy', 'Buyurtma ID', 'Miqdor', 'Javon', 'WMS holati', '', '', 'Tavsiya etilgan harakat'],
-      xHdrS5: ['№', 'O\'qilgan kod', 'Miqdor', 'Qayerda topildi (javon)', 'Holat', '', '', '', 'Tavsiya etilgan harakat'],
-      xHdrS6: ['№', 'Buyurtma (PID)', 'WMS ID', 'Holat', 'Reja (dona)', 'Fakt (dona)', 'Qayerda turibdi', 'Mijoz', 'Tavsiya'],
-      xNotFound: 'TOPILMADI',
-      xActS2: n => `${n} katakka o'tkazish`,
-      xActS3: 'Katakda qoldiring! WMS da qabulni yakunlang',
-      xActS4: 'Javondan oling! Qaytarish omboriga jo\'nating',
-      xActS5: 'Qaytarish qutisiga ajratib qo\'ying',
-      xStatusRetShort: 'Yakunlangan (jo\'natma)',
-      xForeignStatus: 'Boshqa PVZ / ro\'yxatda yo\'q'
-    }
+  // ---------------------------------------------------------------- i18n: RU
+  const I18N_RU = {
+    appName: 'Ревизор ПВЗ',
+    navNew: 'Новая ревизия',
+    navUnl: 'Поиск товара',
+    navHist: 'История ревизий',
+    navSet: 'Настройки',
+    close: 'Закрыть',
+    stepParams: 'Подключение',
+    stepScan: 'Сканирование',
+    stepReport: 'Итоги',
+    pvz: 'ПВЗ',
+    sideDp: 'ID точки (dpKey)',
+    setupTitle: 'Подключение ПВЗ',
+    setupHint: 'ПВЗ и ID точки программа определяет сама. Проверьте статус и начните ревизию.',
+    infoPvz: 'ПВЗ',
+    infoDp: 'ID точки (dpKey)',
+    infoOrders: 'К выдаче (на странице)',
+    infoTg: 'Telegram-токен',
+    tgOk: 'Задан ✓',
+    tgBad: 'Неверный формат',
+    tgMissing: 'Не задан',
+    detectIdle: 'Определение ещё не запускалось.',
+    detecting: 'Определяем ПВЗ и ID точки...',
+    detectOk: 'ПВЗ и ID точки определены автоматически ✓',
+    detectFail: 'Не удалось определить ПВЗ или ID точки',
+    detectBtn: 'Проверить снова',
+    adminContact: '⚠️ Данные ПВЗ не определены. Обратитесь к администратору.',
+    pvzNotFound: 'Название ПВЗ не найдено на странице. Откройте точку в дашборде и обновите страницу (F5).',
+    dpNotFound: 'ID точки (dpKey) не определён или не подтверждён WMS. Обновите страницу (F5).',
+    loadBtn: 'Выгрузить остатки и начать',
+    loadingBtn: 'Загрузка...',
+    loadAuth: 'Авторизация в WMS...',
+    loadList: k => `Выгрузка реестра заказов (dpKey: ${k})...`,
+    loadCollected: n => `Собрано заказов к выдаче: ${n}...`,
+    loadItems: (a, b) => `Загрузка состава товаров: ${a} из ${b}`,
+    confirmFailed: n => `Не удалось загрузить состав ${n} заказов (для них план принят как 1 шт).\nПродолжить ревизию?`,
+    errLoadCancelled: 'Загрузка отменена. Повторите попытку.',
+    dpInvalid: id => `ID ${id} не подтверждён WMS. Обновите страницу (F5).`,
+    dpMismatch: (page, api) => `На странице «К выдаче»: ${page}, а в WMS по этому ID: ${api}. Продолжить?`,
+    errNoToken: 'Токен не найден. Обновите вкладку «Заказы» (F5) и повторите.',
+    errNoAccess: s => `Нет доступа к WMS API (${s}). Обновите страницу (F5).`,
+    errApi: s => `Ошибка WMS API (${s}).`,
+    tgNeedToken: '⚠️ Введите Telegram bot токен в Настройках. Без токена ревизия не начинается.',
+    tgBadToken: p => `⚠️ Неверный токен. Он должен начинаться с ${p}`,
+    tgNeedChat: '⚠️ Не заданы Telegram ID чатов для отчёта.',
+    tgBadChat: '⚠️ Неверный ID чата.',
+    tgCheckFail: '⚠️ Токен не прошёл проверку в Telegram (getMe). Проверьте токен и интернет.',
+    tgSentFail: (s, n) => `⚠️ Отчёт в Telegram отправлен не полностью: ${s} из ${n}. Отправьте Excel вручную.`,
+    scanTitle: pvz => `Сканирование · ${pvz}`,
+    scanSub: 'Сначала отсканируйте ячейку, затем товары на ней.',
+    reportTitle: pvz => `Итоги ревизии · ${pvz}`,
+    reportSub: 'Сводка по всем позициям и рекомендации.',
+    unlTitle: 'Поиск товара',
+    unlSub: 'Поиск товара по штрихкоду: есть ли он в WMS, в каких заказах и ячейках этого ПВЗ.',
+    histTitle: 'Архив ревизий',
+    histSub: 'Ревизии, сохранённые в этом браузере.',
+    setTitle: 'Настройки',
+    setSub: 'Изменения сохраняются автоматически.',
+    statOrders: 'Заказов к выдаче',
+    statPlan: 'Товаров по плану',
+    statScanned: 'Отсканировано',
+    barLabel: (f, tot) => `Найдено ${f} из ${tot} шт`,
+    timerLabel: 'Рабочее время',
+    cellActive: 'Активная ячейка',
+    cellPlaceholder: 'Отсканируйте ячейку',
+    lastBarcode: 'Последний код',
+    scanPlaceholder: 'Сканируйте код или введите вручную и нажмите Enter',
+    hintNeedCell: 'Сначала отсканируйте штрихкод ячейки',
+    hintScanItems: 'Сканируйте товары на этой полке',
+    undo: 'Отменить скан',
+    restartBtn: 'Новая ревизия',
+    restartConfirm: 'Текущая ревизия будет сброшена. Продолжить?',
+    cellItems: 'Учтено в текущей ячейке',
+    finish: 'Итоги ревизии',
+    emptyCell: 'Ячейка пуста. Сканируйте заказы на этой полке.',
+    colOrderBarcode: 'Заказ / Код',
+    colQty: 'Кол-во',
+    badgeAcc: 'ПРИЁМКА',
+    badgeRet: 'ВОЗВРАТ',
+    badgeForeign: 'ЧУЖОЙ',
+    badgeWms: 'WMS',
+    badgeBank: 'UZUM BANK',
+    badgePartner: 'ПАРТНЁР',
+    orderLabel: n => `Заказ №${n}`,
+    pcs: n => `${n} шт`,
+    cellWord: 'ячейка',
+    cellPrefix: 'ячейка ',
+    msgNeedCell: '⚠️ Сначала отсканируйте штрихкод ячейки (полки)!',
+    msgAlreadyFull: pid => `ℹ️ Заказ №${pid} уже учтён полностью.`,
+    msgAccepted: (pid, name) => `✓ Заказ №${pid} (${name}) принят.`,
+    msgSearching: '🔍 Проверка статуса в WMS...',
+    msgAcceptanceHint: '⚠️ В ПРИЁМКЕ. Оставить в ячейке! Завершить приёмку в WMS.',
+    msgAcceptanceDup: 'ℹ️ Эта позиция приёмки уже учтена.',
+    msgReturnHint: '🔴 ВОЗВРАТ / ОТМЕНЁН! Срочно убрать с полки и отправить на склад.',
+    msgReturnDup: 'ℹ️ Эта позиция возврата уже учтена.',
+    msgForeignHint: '⛔ Чужой товар или посылка. Не числится на этом ПВЗ — отложить в возврат!',
+    msgForeignKnown: 'ℹ️ Товар есть в WMS, но у этого ПВЗ нет выданного заказа с ним. Отмечен как чужой.',
+    msgWmsMatched: (pid, title) => `✓ Найден в WMS и привязан к заказу №${pid}${title ? ` (${title})` : ''}.`,
+    msgWmsUnlisted: '🔎 Найден в WMS, но заказа нет в списке ПВЗ.',
+    msgWmsFull: 'ℹ️ Товар из заказа, который уже полностью учтён.',
+    msgUndone: code => `↩️ Скан «${code}» отменён.`,
+    msgNothingToUndo: 'Нечего отменять.',
+    statusAcceptance: 'Размещён / В приёмке',
+    statusReturn: 'Завершён (к возврату)',
+    statusAcceptanceShort: 'В приёмке',
+    statusOk: 'Совпадает',
+    statusShort: 'Недостача',
+    statusMis: 'Не на полке',
+    statusBoth: 'Недостача и не на полке',
+    notFoundShort: 'Не найден',
+    btnXlsx: 'Скачать .xlsx',
+    btnSave: 'Завершить целиком',
+    btnSaved: 'Сохранено ✓',
+    btnBack: 'Вернуться к сканированию',
+    alreadySaved: 'Эта ревизия уже сохранена. Для новой нажмите «Новая ревизия».',
+    savedOk: pvz => `✓ Ревизия ПВЗ ${pvz} сохранена в базу!\nАкт доступен во вкладке «История».`,
+    saveFail: '⚠️ Не удалось сохранить ревизию в базу браузера (нет места). Excel будет скачан.',
+    confirmDelete: 'Удалить эту ревизию из базы?',
+    histEmpty: 'В базе пока нет сохранённых ревизий. После проверки нажмите «Итоги ревизии» → «Завершить целиком».',
+    histNotFound: 'Ничего не найдено.',
+    histSearch: 'Поиск по ПВЗ, PID или штрихкоду',
+    chipOrders: n => `Заказов ${n}`,
+    chipPlan: n => `План ${n}`,
+    chipFact: n => `Факт ${n}`,
+    chipTime: (tot, act) => `Время ${tot} · работа ${act}`,
+    chipShort: n => `Недостач ${n}`,
+    chipMis: n => `Не на полке ${n}`,
+    chipAcc: n => `Приёмка/WMS ${n}`,
+    chipRet: n => `Возвраты ${n}`,
+    chipPartner: n => `Партнёры ${n}`,
+    deleteTitle: 'Удалить из базы',
+    metaOrders: 'Заказов',
+    metaPlan: 'По плану',
+    metaScanned: 'Отсканировано',
+    timeStart: 'Начало',
+    timeTotal: 'Общее время',
+    timeActive: 'Рабочее время',
+    timeSpeed: 'Скорость',
+    speedVal: n => `${n} шт/ч`,
+    speedNA: '—',
+    tileShort: 'Недостачи',
+    tileMis: 'Не на полке',
+    tileUnl: 'Приёмка / без заказа',
+    tileRet: 'Возвраты',
+    tileSur: 'Чужие',
+    tilePartner: 'Партнёрские',
+    ofTotal: n => `из ${n}`,
+    issuesPill: n => `проблем: ${n}`,
+    bannerUnl: n => `Приёмка без заказа: ${n} поз. — открыть отдельную страницу →`,
+    secShort: 'Недостачи',
+    secMis: 'Заказы не на своей полке',
+    secRet: 'Отменённые / возвраты',
+    secSur: 'Чужие товары',
+    secPartner: 'Партнёрские заказы (SX / RX)',
+    pos: n => `${n} поз.`,
+    noShort: 'Недостач не обнаружено. Все заказы на месте!',
+    noMis: 'Все заказы лежат строго на своих местах.',
+    noRet: 'Отменённых заказов на полках не обнаружено.',
+    noSur: 'Чужих товаров не обнаружено.',
+    noPartner: 'Партнёрских заказов (SX / RX) в ревизии нет.',
+    unlAccSec: 'Приняты, но не в списке заказов (в приёмке)',
+    unlWmsSec: 'Найдены в WMS, но не в списке заказов ПВЗ',
+    unlAccCnt: 'В приёмке',
+    unlWmsCnt: 'Найдены в WMS',
+    noAcc: 'Товаров в приёмке без заказа нет.',
+    noWms: 'Товаров, найденных в WMS вне списка, нет.',
+    lblSearch: 'Поиск товара в WMS',
+    srchBtn: 'Найти',
+    srchPh: 'Штрихкод товара, например 1000105322341',
+    searchHint: 'Ищет товар по штрихкоду в каталоге WMS и показывает, в каких заказах и ячейках он числится у этого ПВЗ.',
+    searchNone: 'Товар по этому штрихкоду не найден в WMS.',
+    searchNoRows: 'У этого товара нет выданных (DELIVERED) заказов на ПВЗ.',
+    stockLbl: 'Остаток WMS',
+    yes: 'Да',
+    vrdInOrder: 'Есть в списке заказов этого ПВЗ.',
+    vrdNone: 'Не найден в WMS для этого ПВЗ.',
+    thPhoto: 'Фото',
+    xImgLink: 'Фото (ссылка)',
+    xS6: 'РАЗДЕЛ 6. БЕЗ ЗАКАЗА И НАЙДЕННЫЕ В WMS (ПОДРОБНО — ЛИСТ 2)',
+    xHdrUnl: ['№', 'Товар', 'Считанный код', 'Кол-во', 'Где найден (полка)', 'Статус', 'Заказ WMS', 'Ячейка WMS', 'Рекомендуемое действие'],
+    msgWmsFailed: '⚠️ Ответ WMS не получен (сеть или токен). Отсканируйте код ещё раз — товар не помечен как чужой.',
+    dlvRowsLbl: 'WMS: выданные заказы (DELIVERED)',
+    accRowsLbl: 'WMS: приёмка (acceptance)',
+    no: 'Нет',
+    thPid: 'Заказ (PID)',
+    thMissing: 'Не хватает',
+    thShelf: 'Полка по плану',
+    thClient: 'Клиент',
+    thQty: 'Кол-во',
+    thPlanCell: 'По плану',
+    thActualCell: 'Лежит фактически',
+    thBarcodeLoc: 'Код',
+    thRec: 'Рекомендация',
+    thBarcode: 'Код',
+    thExtra: 'Лишнее кол-во',
+    thFoundAt: 'Где найден',
+    thStatus: 'Статус',
+    thPlanFact: 'План / Факт',
+    thLocation: 'Где лежит',
+    thProduct: 'Товар',
+    thWmsOrder: 'Заказ WMS',
+    thWmsCell: 'Ячейка WMS',
+    thInList: 'В списке ПВЗ',
+    thWmsRef: 'WMS: заказ / ячейка',
+    recAcc: 'Не отправлять на склад! Оставить в ячейке, провести приёмку.',
+    recRet: 'Снять с полки! Оформить отгрузку на возвратный склад.',
+    recPS: 'Товара нет на складе — проверить у партнёра.',
+    recPM: 'Переложить на полку по плану.',
+    recPB: 'Переложить на полку и проверить недостачу у партнёра.',
+    recPO: 'Замечаний нет.',
+    recWmsUnlisted: 'Проверить заказ в WMS, переложить в ячейку WMS или оформить как приёмку.',
+    recWmsFull: 'Лишняя единица сверх плана — отложить и проверить заказ.',
+    gScanner: 'Сканер',
+    gWms: 'Поиск в WMS',
+    gReport: 'Отчёт и Telegram',
+    gView: 'Вид',
+    gSystem: 'Система',
+    setSound: 'Звуки сканера',
+    setSoundD: 'Звуковые сигналы при каждом скане',
+    setVolume: 'Громкость сигналов',
+    setVolumeD: 'От 0 (тихо) до 100%',
+    setFocus: 'Автофокус сканера',
+    setFocusD: 'Возвращать курсор в поле ввода после клика по странице',
+    setHot: 'Горячие клавиши',
+    setHotD: 'Ctrl+Z — отменить последний скан',
+    setLookup: 'Поиск неизвестных кодов в WMS',
+    setLookupD: 'Код не из списка ищется в каталоге WMS и привязывается к заказу, если он там есть',
+    setImages: 'Фото товаров',
+    setImagesD: 'Показывать фото и данные товара при сканировании',
+    setTgTok: 'Telegram bot токен',
+    setTgTokD: 'Обязателен. Начинается с 9289308469: — без него ревизию не начать',
+    setAutoDl: 'Скачивать Excel автоматически',
+    setAutoDlD: 'После сохранения сразу скачивать акт .xlsx',
+    setHistLimit: 'Хранить ревизий в архиве',
+    setHistLimitD: 'От 20 до 300. Старые записи удаляются автоматически',
+    setLang: 'Язык интерфейса',
+    setLangD: 'Авто — по языку сайта',
+    langAuto: 'Авто',
+    setFont: 'Размер шрифта',
+    setFontD: 'Крупнее — удобнее на складе с плохим освещением',
+    fontNormal: 'Обычный',
+    fontLarge: 'Крупный',
+    setCompact: 'Компактный вид',
+    setCompactD: 'Меньше отступов — больше строк на экране',
+    setIdle: 'Порог простоя (мин)',
+    setIdleD: 'Пауза дольше этого значения не учитывается в рабочем времени',
+    setConfirm: 'Подтверждать сброс ревизии',
+    setConfirmD: 'Спрашивать перед «Новая ревизия» и повторной загрузкой',
+    setVersion: 'Версия',
+    setVersionD: 'Текущая версия скрипта',
+    setOn: 'Вкл',
+    setOff: 'Выкл',
+    setSaved: 'Сохранено ✓',
+    setReset: 'Сбросить настройки',
+    setResetOk: 'Настройки сброшены к значениям по умолчанию.',
+    setClear: 'Очистить архив',
+    setClearAsk: 'Удалить ВСЕ сохранённые ревизии из браузера?',
+    setClearOk: 'Архив очищен.',
+    unknown: 'Не определён',
+    noName: '—',
+    mgrName: 'Хожиев Сухроб',
+    tgTitle: '📦 Ревизия ПВЗ завершена',
+    tgPvz: (p, k) => `ПВЗ: ${p} (ID: ${k})`,
+    tgDate: (d, tm) => `Дата: ${d} ${tm}`,
+    tgAuditor: a => `Ревизор: ${a}`,
+    tgOrders: n => `Заказов: ${n}`,
+    tgPlan: n => `План: ${n} шт`,
+    tgFact: n => `Факт: ${n} шт`,
+    tgTime: (tot, act) => `⏱ Время: ${tot} (рабочее: ${act})`,
+    tgShort: (c, u) => `🔴 Недостачи: ${c} поз. (-${u} шт)`,
+    tgMis: (c, u) => `🟡 Не на полке: ${c} поз. (${u} шт)`,
+    tgAcc: (c, u) => `⚠️ Приёмка / без заказа: ${c} поз. (${u} шт)`,
+    tgRet: (c, u) => `🔴 Возвраты: ${c} поз. (${u} шт)`,
+    tgSur: (c, u) => `⛔ Чужие: ${c} поз. (+${u} шт)`,
+    tgPartner: (c, u) => `🤝 Партнёрские (SX/RX) с проблемой: ${c} поз. (${u} шт)`,
+    sheetName: 'Акт ревизии',
+    sheetName2: 'Приёмка без заказа',
+    xTitle: 'АКТ ИНВЕНТАРИЗАЦИИ СКЛАДА ПВЗ',
+    xTitle2: 'ПРИЁМКА БЕЗ ЗАКАЗА (WMS) — ОТДЕЛЬНЫЙ ЛИСТ',
+    xPvz: 'Пункт выдачи:',
+    xDate: 'Дата и время:',
+    xMgr: 'Территориальный управляющий:',
+    xAuditor: 'Ревизор:',
+    xStatus: 'Статус проверки:',
+    xStatusDone: 'Завершена целиком (сохранено в базу)',
+    xSummary: '=== ИТОГОВАЯ СВОДКА РЕВИЗИИ ===',
+    xHdrInd: 'Показатель',
+    xHdrQty: 'Количество',
+    xHdrStatus: 'Статус',
+    xSumOrders: 'Всего клиентских заказов в плане WMS:',
+    xSumPlan: 'Товаров по плану:',
+    xSumScanned: 'Всего отсканировано товаров:',
+    xSumShort: 'Чистая недостача (не найдены на складе):',
+    xSumMis: 'Заказы не на своей полке:',
+    xSumAcc: 'Приёмка без заказа (позиций):',
+    xSumRet: 'Отменённые / возвраты (к отгрузке на склад):',
+    xSumSur: 'Чужие товары (не числятся за ПВЗ):',
+    xSumPartner: 'Партнёрские заказы SX/RX с проблемой:',
+    xSumTime: 'Затраченное время (общее / рабочее):',
+    xStPlanToIssue: 'План к выдаче',
+    xStPlanPcs: 'План штук',
+    xStFact: 'Факт на складе',
+    xStShort: n => `Не хватает: -${n} шт`,
+    xStMis: n => `${n} шт требуют перемещения`,
+    xStAccSheet: 'Подробно — на листе 2',
+    xStRet: n => `${n} шт (срочно снять с полки на склад)`,
+    xStSur: n => `+${n} шт в коробку возвратов`,
+    xStPartner: n => `${n} шт с проблемой`,
+    xStTime: (act, s, e) => `Рабочее: ${act} · с ${s} до ${e}`,
+    xS1: 'РАЗДЕЛ 1. НЕДОСТАЧИ (ЗАКАЗЫ, КОТОРЫХ НЕТ НА СКЛАДЕ)',
+    xS2: 'РАЗДЕЛ 2. ЗАКАЗЫ НЕ НА СВОЕЙ ПОЛКЕ',
+    xS3: 'РАЗДЕЛ 3. ОТМЕНЁННЫЕ ЗАКАЗЫ И ВОЗВРАТЫ (СРОЧНО УБРАТЬ С ПОЛКИ)',
+    xS4: 'РАЗДЕЛ 4. ЧУЖИЕ ТОВАРЫ И НЕОПОЗНАННЫЕ ИЗЛИШКИ',
+    xS5: 'РАЗДЕЛ 5. ПАРТНЁРСКИЕ ЗАКАЗЫ (SX / RX)',
+    xB1: 'РАЗДЕЛ 1. ТОВАРЫ В ПРИЁМКЕ БЕЗ ЗАКАЗА (НЕ ОТПРАВЛЯТЬ НА СКЛАД!)',
+    xB2: 'РАЗДЕЛ 2. ТОВАРЫ, НАЙДЕННЫЕ В WMS, НО НЕ В СПИСКЕ ЗАКАЗОВ ПВЗ',
+    xOkShort: '✓ Недостач не обнаружено. Все заказы на месте!',
+    xOkMis: '✓ Все найденные заказы лежат строго на своих местах.',
+    xOkRet: '✓ Забытых отменённых заказов или возвратов на полках не обнаружено.',
+    xOkSur: '✓ Лишних или чужих посылок на складе не обнаружено.',
+    xOkPartner: 'Партнёрских заказов (SX / RX) в ревизии нет.',
+    xOkAcc: '✓ Товаров в приёмке без заказа не обнаружено.',
+    xOkWms: '✓ Товаров, найденных в WMS вне списка заказов, нет.',
+    xHdrS1: ['№', 'Номер заказа (PID)', 'ID в WMS', 'Код (SKU / Место)', 'Не хватает', 'Полка по плану', 'Где найден', 'Клиент', 'Телефон'],
+    xHdrS2: ['№', 'Номер заказа (PID)', 'ID в WMS', 'Код (SKU / Место)', 'Кол-во', 'Полка по плану', 'Где лежит по факту', 'Клиент', 'Действие'],
+    xHdrS3: ['№', 'Считанный код', 'ID заказа', 'Кол-во', 'Полка', 'Статус в WMS', '', '', 'Рекомендуемое действие'],
+    xHdrS4: ['№', 'Считанный код', 'Товар', 'Кол-во', 'Где найден (полка)', 'Статус', '', '', 'Рекомендуемое действие'],
+    xHdrS5: ['№', 'Заказ (PID)', 'ID в WMS', 'Статус', 'План (шт)', 'Факт (шт)', 'Где лежит', 'Клиент', 'Рекомендация'],
+    xHdrAcc: ['№', 'Считанный код', 'Товар', 'Кол-во', 'Где найден (полка)', 'Статус', '', '', 'Рекомендуемое действие'],
+    xHdrWms: ['№', 'Считанный код', 'Товар', 'Кол-во', 'Где найден (полка)', 'Заказ WMS', 'Ячейка WMS', '', 'Рекомендуемое действие'],
+    xNotFound: 'НЕ НАЙДЕН',
+    xActS2: n => `Переложить в ячейку ${n}`,
+    xActS3: 'Оставить в ячейке! Завершить приёмку в WMS',
+    xActS4: 'Снять с полки! Оформить отгрузку на возвратный склад',
+    xActS5: 'Отложить в коробку возвратов',
+    xActWms: 'Проверить заказ в WMS и переложить в ячейку WMS',
+    xActWmsFull: 'Лишняя единица сверх плана — отложить и проверить',
+    xStatusRetShort: 'Завершён (отгрузка)',
+    xForeignStatus: 'Чужой ПВЗ / не числится'
   };
 
-  let LANG = 'ru';
-  let lastLocaleAt = 0;
+  // ---------------------------------------------------------------- i18n: UZ
+  const I18N_UZ = {
+    appName: 'PVZ inventarizatsiya',
+    navNew: 'Yangi inventarizatsiya',
+    navUnl: 'Tovar qidirish',
+    navHist: 'Inventarizatsiyalar tarixi',
+    navSet: 'Sozlamalar',
+    close: 'Yopish',
+    stepParams: 'Ulanish',
+    stepScan: 'Skanerlash',
+    stepReport: 'Natija',
+    pvz: 'PVZ',
+    sideDp: 'Nuqta ID (dpKey)',
+    setupTitle: 'PVZ ga ulanish',
+    setupHint: 'PVZ va nuqta ID ni dastur o\'zi aniqlaydi. Holatni tekshirib, inventarizatsiyani boshlang.',
+    infoPvz: 'PVZ',
+    infoDp: 'Nuqta ID (dpKey)',
+    infoOrders: 'Berishga (sahifada)',
+    infoTg: 'Telegram token',
+    tgOk: 'Kiritilgan ✓',
+    tgBad: 'Format noto\'g\'ri',
+    tgMissing: 'Kiritilmagan',
+    detectIdle: 'Aniqlash hali boshlanmagan.',
+    detecting: 'PVZ va nuqta ID aniqlanmoqda...',
+    detectOk: 'PVZ va nuqta ID avtomatik aniqlandi ✓',
+    detectFail: 'PVZ yoki nuqta ID ni aniqlab bo\'lmadi',
+    detectBtn: 'Qayta tekshirish',
+    adminContact: '⚠️ PVZ ma\'lumotlari aniqlanmadi. Iltimos, administratorga murojaat qiling.',
+    pvzNotFound: 'Sahifada PVZ nomi topilmadi. Dashbordda nuqtani oching va sahifani yangilang (F5).',
+    dpNotFound: 'Nuqta ID (dpKey) aniqlanmadi yoki WMS tasdiqlamadi. Sahifani yangilang (F5).',
+    loadBtn: 'Qoldiqlarni yuklab boshlash',
+    loadingBtn: 'Yuklanmoqda...',
+    loadAuth: 'WMS ga avtorizatsiya...',
+    loadList: k => `Buyurtmalar reestri yuklanmoqda (dpKey: ${k})...`,
+    loadCollected: n => `Berishga yig'ilgan buyurtmalar: ${n}...`,
+    loadItems: (a, b) => `Mahsulotlar tarkibi yuklanmoqda: ${a} / ${b}`,
+    confirmFailed: n => `${n} ta buyurtma tarkibini yuklab bo'lmadi (ular uchun reja 1 dona deb olindi).\nDavom etasizmi?`,
+    errLoadCancelled: 'Yuklash bekor qilindi. Qaytadan urining.',
+    dpInvalid: id => `ID ${id} WMS tomonidan tasdiqlanmadi. Sahifani yangilang (F5).`,
+    dpMismatch: (page, api) => `Sahifadagi «Berishga»: ${page} ta, WMS da: ${api} ta. Davom etasizmi?`,
+    errNoToken: 'Token topilmadi. «Buyurtmalar» yorlig\'ini yangilang (F5) va qaytadan urining.',
+    errNoAccess: s => `WMS API ga kirish yo'q (${s}). Sahifani yangilang (F5).`,
+    errApi: s => `WMS API xatosi (${s}).`,
+    tgNeedToken: '⚠️ Sozlamalarda Telegram bot tokenini kiriting. Tokensiz inventarizatsiyani boshlab bo\'lmaydi.',
+    tgBadToken: p => `⚠️ Token noto'g'ri. U ${p} bilan boshlanishi kerak`,
+    tgNeedChat: '⚠️ Hisobot uchun Telegram chat ID lari belgilanmagan.',
+    tgBadChat: '⚠️ Chat ID noto\'g\'ri.',
+    tgCheckFail: '⚠️ Token Telegram tekshiruvidan o\'tmadi (getMe). Tokenni va internetni tekshiring.',
+    tgSentFail: (s, n) => `⚠️ Hisobot Telegram ga to'liq yuborilmadi: ${s} / ${n}. Excel faylni qo'lda yuboring.`,
+    scanTitle: pvz => `Skanerlash · ${pvz}`,
+    scanSub: 'Avval katakni skanerlang, so\'ng undagi mahsulotlarni.',
+    reportTitle: pvz => `Inventarizatsiya natijalari · ${pvz}`,
+    reportSub: 'Barcha pozitsiyalar bo\'yicha xulosa va tavsiyalar.',
+    unlTitle: 'Tovar qidirish',
+    unlSub: 'Shtrixkod bo\'yicha tovarni qidiring: WMS da bor-yo\'qligi, qaysi buyurtma va katakda ekani.',
+    histTitle: 'Inventarizatsiyalar arxivi',
+    histSub: 'Ushbu brauzerda saqlangan inventarizatsiyalar.',
+    setTitle: 'Sozlamalar',
+    setSub: 'O\'zgarishlar avtomatik saqlanadi.',
+    statOrders: 'Berishga buyurtmalar',
+    statPlan: 'Reja bo\'yicha mahsulotlar',
+    statScanned: 'Skanerlangan',
+    barLabel: (f, tot) => `Topildi ${f} / ${tot} dona`,
+    timerLabel: 'Ish vaqti',
+    cellActive: 'Faol katak',
+    cellPlaceholder: 'Katakni skanerlang',
+    lastBarcode: 'Oxirgi kod',
+    scanPlaceholder: 'Skanerlang yoki kodni qo\'lda kiriting va Enter bosing',
+    hintNeedCell: 'Avval katak shtrixkodini skanerlang',
+    hintScanItems: 'Ushbu javondagi mahsulotlarni skanerlang',
+    undo: 'Skanni bekor qilish',
+    restartBtn: 'Yangi inventarizatsiya',
+    restartConfirm: 'Joriy inventarizatsiya bekor qilinadi. Davom etasizmi?',
+    cellItems: 'Joriy katakda hisobga olingan',
+    finish: 'Natijalarni ko\'rish',
+    emptyCell: 'Katak bo\'sh. Ushbu javondagi buyurtmalarni skanerlang.',
+    colOrderBarcode: 'Buyurtma / Kod',
+    colQty: 'Miqdor',
+    badgeAcc: 'QABULDA',
+    badgeRet: 'QAYTARISH',
+    badgeForeign: 'BEGONA',
+    badgeWms: 'WMS',
+    badgeBank: 'UZUM BANK',
+    badgePartner: 'HAMKOR',
+    orderLabel: n => `Buyurtma №${n}`,
+    pcs: n => `${n} dona`,
+    cellWord: 'katak',
+    cellPrefix: 'katak ',
+    msgNeedCell: '⚠️ Avval katak (javon) shtrixkodini skanerlang!',
+    msgAlreadyFull: pid => `ℹ️ Buyurtma №${pid} to'liq hisobga olingan.`,
+    msgAccepted: (pid, name) => `✓ Buyurtma №${pid} (${name}) qabul qilindi.`,
+    msgSearching: '🔍 WMS da holat tekshirilmoqda...',
+    msgAcceptanceHint: '⚠️ QABULDA. Katakda qoldiring! WMS da qabulni yakunlang.',
+    msgAcceptanceDup: 'ℹ️ Bu qabul pozitsiyasi allaqachon hisobga olingan.',
+    msgReturnHint: '🔴 QAYTARISH / BEKOR QILINGAN! Zudlik bilan javondan olib, omborga yuboring.',
+    msgReturnDup: 'ℹ️ Bu qaytarish pozitsiyasi allaqachon hisobga olingan.',
+    msgForeignHint: '⛔ Boshqa mahsulot yoki jo\'natma. Ushbu PVZ ga tegishli emas — qaytarishga ajratib qo\'ying!',
+    msgForeignKnown: 'ℹ️ Mahsulot WMS da bor, lekin bu PVZ da unga tegishli berilmagan buyurtma yo\'q. Begona deb belgilandi.',
+    msgWmsMatched: (pid, title) => `✓ WMS da topildi va №${pid} buyurtmaga bog'landi${title ? ` (${title})` : ''}.`,
+    msgWmsUnlisted: '🔎 WMS da topildi, lekin buyurtma PVZ ro\'yxatida yo\'q.',
+    msgWmsFull: 'ℹ️ Buyurtma mahsuloti allaqachon to\'liq hisobga olingan.',
+    msgUndone: code => `↩️ «${code}» skani bekor qilindi.`,
+    msgNothingToUndo: 'Bekor qilish uchun hech narsa yo\'q.',
+    statusAcceptance: 'Joylashtirilgan / Qabulda',
+    statusReturn: 'Yakunlangan (qaytarishga)',
+    statusAcceptanceShort: 'Qabulda',
+    statusOk: 'Mos',
+    statusShort: 'Kamomad',
+    statusMis: 'Joyida emas',
+    statusBoth: 'Kamomad va joyida emas',
+    notFoundShort: 'Topilmadi',
+    btnXlsx: 'Excel yuklab olish',
+    btnSave: 'Butunlay yakunlash',
+    btnSaved: 'Saqlangan ✓',
+    btnBack: 'Skanerlashga qaytish',
+    alreadySaved: 'Bu inventarizatsiya allaqachon saqlangan. Yangisi uchun «Yangi inventarizatsiya» tugmasini bosing.',
+    savedOk: pvz => `✓ ${pvz} inventarizatsiyasi bazaga saqlandi!\nAkt «Tarix» bo'limida mavjud.`,
+    saveFail: '⚠️ Inventarizatsiyani brauzer bazasiga saqlab bo\'lmadi (joy yetarli emas). Excel yuklab olinadi.',
+    confirmDelete: 'Bu inventarizatsiyani bazadan o\'chirasizmi?',
+    histEmpty: 'Bazada hali saqlangan inventarizatsiyalar yo\'q. Tekshiruvdan keyin «Butunlay yakunlash» tugmasini bosing.',
+    histNotFound: 'Hech narsa topilmadi.',
+    histSearch: 'PVZ, PID yoki shtrixkod bo\'yicha qidiruv',
+    chipOrders: n => `Buyurtmalar ${n}`,
+    chipPlan: n => `Reja ${n}`,
+    chipFact: n => `Fakt ${n}`,
+    chipTime: (tot, act) => `Vaqt ${tot} · ish ${act}`,
+    chipShort: n => `Kamomad ${n}`,
+    chipMis: n => `Joyida emas ${n}`,
+    chipAcc: n => `Qabul/WMS ${n}`,
+    chipRet: n => `Qaytarish ${n}`,
+    chipPartner: n => `Hamkor ${n}`,
+    deleteTitle: 'Bazadan o\'chirish',
+    metaOrders: 'Buyurtmalar',
+    metaPlan: 'Reja bo\'yicha',
+    metaScanned: 'Skanerlangan',
+    timeStart: 'Boshlangan',
+    timeTotal: 'Umumiy vaqt',
+    timeActive: 'Ish vaqti',
+    timeSpeed: 'Tezlik',
+    speedVal: n => `${n} dona/soat`,
+    speedNA: '—',
+    tileShort: 'Kamomad',
+    tileMis: 'Joyida emas',
+    tileUnl: 'Qabul / buyurtmasiz',
+    tileRet: 'Qaytarish',
+    tileSur: 'Begona',
+    tilePartner: 'Hamkor',
+    ofTotal: n => `${n} tadan`,
+    issuesPill: n => `muammoli: ${n}`,
+    bannerUnl: n => `Buyurtmasiz qabul: ${n} poz. — alohida sahifani ochish →`,
+    secShort: 'Kamomad',
+    secMis: 'Noto\'g\'ri javondagi buyurtmalar',
+    secRet: 'Bekor qilingan / qaytarishlar',
+    secSur: 'Begona mahsulotlar',
+    secPartner: 'Hamkor buyurtmalari (SX / RX)',
+    pos: n => `${n} poz.`,
+    noShort: 'Kamomad aniqlanmadi. Barcha buyurtmalar joyida!',
+    noMis: 'Barcha buyurtmalar o\'z javonlarida.',
+    noRet: 'Javonlarda bekor qilingan buyurtmalar topilmadi.',
+    noSur: 'Begona mahsulotlar topilmadi.',
+    noPartner: 'Ushbu inventarizatsiyada hamkor buyurtmalari (SX / RX) yo\'q.',
+    unlAccSec: 'Qabulda, lekin buyurtmalar ro\'yxatida yo\'q',
+    unlWmsSec: 'WMS da topilgan, lekin PVZ buyurtmalari ro\'yxatida yo\'q',
+    unlAccCnt: 'Qabulda',
+    unlWmsCnt: 'WMS da topildi',
+    noAcc: 'Buyurtmasiz qabulda mahsulot yo\'q.',
+    noWms: 'Ro\'yxatdan tashqari WMS mahsulotlari yo\'q.',
+    lblSearch: 'WMS da mahsulot qidirish',
+    srchBtn: 'Topish',
+    srchPh: 'Mahsulot shtrixkodi, masalan 1000105322341',
+    searchHint: 'Shtrixkod bo\'yicha WMS katalogidan mahsulotni topadi va uning ushbu PVZ dagi buyurtma va katakchalarini ko\'rsatadi.',
+    searchNone: 'Bu shtrixkod bo\'yicha WMS da mahsulot topilmadi.',
+    searchNoRows: 'Bu mahsulot bo\'yicha PVZ da berilgan (DELIVERED) buyurtmalar yo\'q.',
+    stockLbl: 'WMS qoldig\'i',
+    yes: 'Ha',
+    vrdInOrder: "Bu PVZ buyurtmalar ro'yxatida bor.",
+    vrdNone: "Bu PVZ uchun WMS da topilmadi.",
+    thPhoto: 'Rasm',
+    xImgLink: 'Rasm (havola)',
+    xS6: 'BO\'LIM 6. BUYURTMASIZ VA WMS DA TOPILGANLAR (BATAFSIL — 2-VARAQ)',
+    xHdrUnl: ['№', 'Mahsulot', 'O\'qilgan kod', 'Miqdor', 'Qayerda topildi (javon)', 'Holat', 'WMS buyurtma', 'WMS katak', 'Tavsiya etilgan harakat'],
+    msgWmsFailed: '⚠️ WMS javobi olinmadi (tarmoq yoki token). Kodni qayta skanerlang — mahsulot begona deb belgilanmadi.',
+    dlvRowsLbl: 'WMS: berilgan buyurtmalar (DELIVERED)',
+    accRowsLbl: 'WMS: qabul (acceptance)',
+    no: 'Yo\'q',
+    thPid: 'Buyurtma (PID)',
+    thMissing: 'Yetishmaydi',
+    thShelf: 'Reja bo\'yicha javon',
+    thClient: 'Mijoz',
+    thQty: 'Miqdor',
+    thPlanCell: 'Reja bo\'yicha',
+    thActualCell: 'Haqiqatda turibdi',
+    thBarcodeLoc: 'Kod',
+    thRec: 'Tavsiya',
+    thBarcode: 'Kod',
+    thExtra: 'Ortiqcha miqdor',
+    thFoundAt: 'Qayerda topildi',
+    thStatus: 'Holat',
+    thPlanFact: 'Reja / Fakt',
+    thLocation: 'Qayerda turibdi',
+    thProduct: 'Mahsulot',
+    thWmsOrder: 'WMS buyurtma',
+    thWmsCell: 'WMS katak',
+    thInList: 'PVZ ro\'yxatida',
+    thWmsRef: 'WMS: buyurtma / katak',
+    recAcc: 'Omborga yubormang! Katakda qoldiring, qabulni o\'tkazing.',
+    recRet: 'Javondan oling! Qaytarish omboriga jo\'nating.',
+    recPS: 'Omborda mahsulot yo\'q — hamkor bilan tekshiring.',
+    recPM: 'Rejadagi javonga qo\'ying.',
+    recPB: 'Javonga qo\'ying va hamkor bilan kamomadni tekshiring.',
+    recPO: 'Muammo yo\'q.',
+    recWmsUnlisted: 'WMS da buyurtmani tekshiring, WMS katagiga qo\'ying yoki qabul sifatida rasmiylashtiring.',
+    recWmsFull: 'Reja dan ortiqcha birlik — ajratib qo\'ying va buyurtmani tekshiring.',
+    gScanner: 'Skaner',
+    gWms: 'WMS qidiruvi',
+    gReport: 'Hisobot va Telegram',
+    gView: 'Ko\'rinish',
+    gSystem: 'Tizim',
+    setSound: 'Skaner ovozlari',
+    setSoundD: 'Har bir skanerlashda ovozli signal',
+    setVolume: 'Signal balandligi',
+    setVolumeD: '0 (sokin) dan 100% gacha',
+    setFocus: 'Skaner avtofokusi',
+    setFocusD: 'Sahifani bosgandan keyin kursorni kiritish maydoniga qaytarish',
+    setHot: 'Tezkor tugmalar',
+    setHotD: 'Ctrl+Z — oxirgi skanni bekor qilish',
+    setLookup: 'Noma\'lum kodlarni WMS da qidirish',
+    setLookupD: 'Ro\'yxatda bo\'lmagan kod WMS katalogidan qidiriladi va buyurtmaga bog\'lanadi',
+    setImages: 'Mahsulot rasmlari',
+    setImagesD: 'Skanerlashda mahsulot rasmi va ma\'lumotini ko\'rsatish',
+    setTgTok: 'Telegram bot tokeni',
+    setTgTokD: 'Majburiy. 9289308469: bilan boshlanadi — bo\'lmasa revizani boshlab bo\'lmaydi',
+    setAutoDl: 'Excel ni avtomatik yuklash',
+    setAutoDlD: 'Saqlagandan keyin .xlsx aktni darhol yuklab olish',
+    setHistLimit: 'Arxivda saqlanadigan inventarizatsiyalar',
+    setHistLimitD: '20 dan 300 gacha. Eski yozuvlar avtomatik o\'chadi',
+    setLang: 'Interfeys tili',
+    setLangD: 'Avto — sayt tiliga qarab',
+    langAuto: 'Avto',
+    setFont: 'Shrift o\'lchami',
+    setFontD: 'Kattaroq — omborda yorug\'lik yomon bo\'lsa qulay',
+    fontNormal: 'Oddiy',
+    fontLarge: 'Katta',
+    setCompact: 'Ixcham ko\'rinish',
+    setCompactD: 'Kamroq bo\'shliq — ekranda ko\'proq qator',
+    setIdle: 'Turib qolish chegarasi (daq)',
+    setIdleD: 'Bu vaqtdan uzoq pauza ish vaqtiga kiritilmaydi',
+    setConfirm: 'Inventarizatsiyani tiklashni tasdiqlash',
+    setConfirmD: '«Yangi inventarizatsiya» va qayta yuklashdan oldin so\'rash',
+    setVersion: 'Versiya',
+    setVersionD: 'Skriptning joriy versiyasi',
+    setOn: 'Yoqilgan',
+    setOff: 'O\'chirilgan',
+    setSaved: 'Saqlandi ✓',
+    setReset: 'Sozlamalarni tiklash',
+    setResetOk: 'Sozlamalar standart qiymatlarga qaytarildi.',
+    setClear: 'Arxivni tozalash',
+    setClearAsk: 'Brauzerdagi BARCHA saqlangan inventarizatsiyalar o\'chirilsinmi?',
+    setClearOk: 'Arxiv tozalandi.',
+    unknown: 'Noma\'lum',
+    noName: '—',
+    mgrName: 'Xojiyev Suxrob',
+    tgTitle: '📦 PVZ inventarizatsiyasi yakunlandi',
+    tgPvz: (p, k) => `PVZ: ${p} (ID: ${k})`,
+    tgDate: (d, tm) => `Sana: ${d} ${tm}`,
+    tgAuditor: a => `Inventarizatsiya o'tkazuvchi: ${a}`,
+    tgOrders: n => `Buyurtmalar: ${n}`,
+    tgPlan: n => `Reja: ${n} dona`,
+    tgFact: n => `Fakt: ${n} dona`,
+    tgTime: (tot, act) => `⏱ Vaqt: ${tot} (ish: ${act})`,
+    tgShort: (c, u) => `🔴 Kamomad: ${c} poz. (-${u} dona)`,
+    tgMis: (c, u) => `🟡 Joyida emas: ${c} poz. (${u} dona)`,
+    tgAcc: (c, u) => `⚠️ Qabul / buyurtmasiz: ${c} poz. (${u} dona)`,
+    tgRet: (c, u) => `🔴 Qaytarishlar: ${c} poz. (${u} dona)`,
+    tgSur: (c, u) => `⛔ Begona: ${c} poz. (+${u} dona)`,
+    tgPartner: (c, u) => `🤝 Hamkor (SX/RX) muammoli: ${c} poz. (${u} dona)`,
+    sheetName: 'Inventarizatsiya akti',
+    sheetName2: 'Qabul va buyurtmasiz',
+    xTitle: 'PVZ OMBOR INVENTARIZATSIYA AKTI',
+    xTitle2: 'BUYURTMASIZ QABUL (WMS) — ALOHIDA VARAQ',
+    xPvz: 'Berish punkti:',
+    xDate: 'Sana va vaqt:',
+    xMgr: 'Hududiy boshqaruvchi:',
+    xAuditor: 'Inventarizatsiya o\'tkazuvchi:',
+    xStatus: 'Tekshiruv holati:',
+    xStatusDone: 'To\'liq yakunlangan (bazaga saqlangan)',
+    xSummary: '=== INVENTARIZATSIYA UMUMIY NATIJASI ===',
+    xHdrInd: 'Ko\'rsatkich',
+    xHdrQty: 'Miqdor',
+    xHdrStatus: 'Holat',
+    xSumOrders: 'WMS rejasidagi mijoz buyurtmalari:',
+    xSumPlan: 'Reja bo\'yicha mahsulotlar:',
+    xSumScanned: 'Jami skanerlangan mahsulotlar:',
+    xSumShort: 'Sof kamomad (omborda topilmadi):',
+    xSumMis: 'Noto\'g\'ri javondagi buyurtmalar:',
+    xSumAcc: 'Buyurtmasiz qabul (pozitsiya):',
+    xSumRet: 'Bekor qilingan / qaytarishlar (omborga jo\'natish):',
+    xSumSur: 'Begona mahsulotlar (PVZ ga tegishli emas):',
+    xSumPartner: 'Hamkor (SX/RX) buyurtmalari muammoli:',
+    xSumTime: 'Sarflangan vaqt (umumiy / ish):',
+    xStPlanToIssue: 'Berish rejasi',
+    xStPlanPcs: 'Reja donalari',
+    xStFact: 'Ombordagi fakt',
+    xStShort: n => `Yetishmaydi: -${n} dona`,
+    xStMis: n => `${n} dona joyini o'zgartirish kerak`,
+    xStAccSheet: 'Batafsil — 2-varaqda',
+    xStRet: n => `${n} dona (zudlik bilan javondan olib omborga)`,
+    xStSur: n => `+${n} dona qaytarish qutisiga`,
+    xStPartner: n => `${n} dona muammoli`,
+    xStTime: (act, s, e) => `Ish vaqti: ${act} · ${s} dan ${e} gacha`,
+    xS1: 'BO\'LIM 1. KAMOMAD (OMBORDA YO\'Q BUYURTMALAR)',
+    xS2: 'BO\'LIM 2. NOTO\'G\'RI JAVONDAGI BUYURTMALAR',
+    xS3: 'BO\'LIM 3. BEKOR QILINGAN BUYURTMALAR VA QAYTARISHLAR (ZUDLIK BILAN JAVONDAN OLING)',
+    xS4: 'BO\'LIM 4. BEGONA MAHSULOTLAR VA ANIQLANMAGAN ORTIQCHALAR',
+    xS5: 'BO\'LIM 5. HAMKOR BUYURTMALARI (SX / RX) — BARCHASI VA HOLATI',
+    xB1: 'BO\'LIM 1. QABULDAGI MAHSULOTLAR, BUYURTMA YO\'Q (OMBORGA YUBORMANG!)',
+    xB2: 'BO\'LIM 2. WMS DA TOPILGAN, LEKIN PVZ BUYURTMALARI RO\'YXATIDA YO\'Q MAHSULOTLAR',
+    xOkShort: '✓ Kamomad aniqlanmadi. Barcha buyurtmalar joyida!',
+    xOkMis: '✓ Topilgan buyurtmalar barchasi o\'z joyida.',
+    xOkRet: '✓ Javonlarda unutilgan bekor qilingan buyurtma yoki qaytarish topilmadi.',
+    xOkSur: '✓ Omborda ortiqcha yoki begona jo\'natmalar topilmadi.',
+    xOkPartner: 'Ushbu inventarizatsiyada hamkor buyurtmalari (SX / RX) yo\'q.',
+    xOkAcc: '✓ Buyurtmasiz qabulda mahsulot topilmadi.',
+    xOkWms: '✓ Ro\'yxatdan tashqari WMS mahsulotlari topilmadi.',
+    xHdrS1: ['№', 'Buyurtma raqami (PID)', 'WMS ID', 'Kod (SKU / Joy)', 'Yetishmaydi', 'Reja bo\'yicha javon', 'Qayerda topildi', 'Mijoz', 'Telefon'],
+    xHdrS2: ['№', 'Buyurtma raqami (PID)', 'WMS ID', 'Kod (SKU / Joy)', 'Miqdor', 'Reja bo\'yicha javon', 'Haqiqatda qayerda', 'Mijoz', 'Harakat'],
+    xHdrS3: ['№', 'O\'qilgan kod', 'Buyurtma ID', 'Miqdor', 'Javon', 'WMS holati', '', '', 'Tavsiya etilgan harakat'],
+    xHdrS4: ['№', 'O\'qilgan kod', 'Mahsulot', 'Miqdor', 'Qayerda topildi (javon)', 'Holat', '', '', 'Tavsiya etilgan harakat'],
+    xHdrS5: ['№', 'Buyurtma (PID)', 'WMS ID', 'Holat', 'Reja (dona)', 'Fakt (dona)', 'Qayerda turibdi', 'Mijoz', 'Tavsiya'],
+    xHdrAcc: ['№', 'O\'qilgan kod', 'Mahsulot', 'Miqdor', 'Qayerda topildi (javon)', 'Holat', '', '', 'Tavsiya etilgan harakat'],
+    xHdrWms: ['№', 'O\'qilgan kod', 'Mahsulot', 'Miqdor', 'Qayerda topildi (javon)', 'WMS buyurtma', 'WMS katak', '', 'Tavsiya etilgan harakat'],
+    xNotFound: 'TOPILMADI',
+    xActS2: n => `${n} katakka o'tkazish`,
+    xActS3: 'Katakda qoldiring! WMS da qabulni yakunlang',
+    xActS4: 'Javondan oling! Qaytarish omboriga jo\'nating',
+    xActS5: 'Qaytarish qutisiga ajratib qo\'ying',
+    xActWms: 'WMS da buyurtmani tekshiring va WMS katagiga o\'tkazing',
+    xActWmsFull: 'Reja dan ortiqcha birlik — ajratib qo\'ying va tekshiring',
+    xStatusRetShort: 'Yakunlangan (jo\'natma)',
+    xForeignStatus: 'Boshqa PVZ / ro\'yxatda yo\'q'
+  };
+
+  const I18N = { ru: I18N_RU, uz: I18N_UZ };
 
   function t(key, ...args) {
     const dict = I18N[LANG] || I18N.ru;
@@ -643,12 +826,13 @@
   }
 
   // ---------------------------------------------------------------- storage / locale
-  function readAllStorage() {
+  function readAllStorage(skipOwn) {
     const out = [];
     for (const s of [sessionStorage, localStorage]) {
       try {
         for (let i = 0; i < s.length; i++) {
           const key = s.key(i);
+          if (skipOwn && /^uzum_inventory/.test(key)) continue;
           const raw = s.getItem(key);
           if (raw == null) continue;
           let parsed;
@@ -670,8 +854,20 @@
     return undefined;
   }
 
+  function findDeepAny(obj, keys, depth = 0) {
+    if (!obj || typeof obj !== 'object' || depth > 6) return undefined;
+    for (const k of keys) {
+      if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] != null) return obj[k];
+    }
+    for (const v of Object.values(obj)) {
+      const r = findDeepAny(v, keys, depth + 1);
+      if (r !== undefined) return r;
+    }
+    return undefined;
+  }
+
   function detectLocale() {
-    const items = readAllStorage();
+    const items = readAllStorage(false);
     const direct = items.find(i => i.key === 'locale');
     if (direct && typeof direct.parsed !== 'object') {
       const v = String(direct.parsed ?? direct.raw);
@@ -698,7 +894,7 @@
 
   function getAuditorName() {
     let info = null;
-    for (const i of readAllStorage()) {
+    for (const i of readAllStorage(false)) {
       const u = findDeep(i.parsed, 'userInfo');
       if (u && typeof u === 'object' && (u.firstName || u.lastName)) { info = u; break; }
     }
@@ -712,6 +908,11 @@
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
+
+  const $ = id => document.getElementById(id);
+  const pad2 = n => String(n).padStart(2, '0');
+  const cut = (s, n) => { const v = String(s || ''); return v.length > n ? v.slice(0, n) + '…' : v; };
+  const fmtMoney = v => (Number(v) || 0).toLocaleString('ru-RU') + ' UZS';
 
   function maskPhone(p) {
     if (!p) return '';
@@ -729,13 +930,13 @@
     return `${c?.firstName || ''} ${c?.lastName || ''}`.trim() || t('noName');
   }
 
+  function safeCustomerName(c) {
+    return escHtml(c?.firstName || '');
+  }
+
   function sanitizeFileName(s) {
     return String(s).replace(/[\\/:*?"<>|]+/g, '_');
   }
-
-  function $(id) { return document.getElementById(id); }
-
-  const pad2 = n => String(n).padStart(2, '0');
 
   // ms -> HH:MM:SS
   function fmtDur(ms) {
@@ -743,7 +944,7 @@
     return `${pad2(Math.floor(s / 3600))}:${pad2(Math.floor((s % 3600) / 60))}:${pad2(s % 60)}`;
   }
 
-  // ms -> HH:MM (soat:daqiqa)
+  // ms -> HH:MM
   function fmtClock(ms) {
     if (!ms) return '—';
     const d = new Date(ms);
@@ -759,8 +960,6 @@
     return String(o?.b2cOrderPublicId ?? o?.b2cPublicOrderId ?? o?.orderNumber ?? '').trim();
   }
 
-  // Hamkor (SX/RX) buyurtma raqamining to'liq ko'rinishi: RX225554565UZ, SX24456654456UZ
-  const PARTNER_FULL_RE = /^(SX|RX)\d{4,}[A-Z0-9-]*$/i;
   function findPartnerFullId(o) {
     if (!o || typeof o !== 'object') return '';
     let best = '';
@@ -796,7 +995,7 @@
     return '';
   }
 
-  // UZUM BANK buyurtmasimi. SX/RX (hamkor) buyurtmalari bank hisoblanmaydi.
+  // UZUM BANK buyurtmasi. SX/RX (hamkor) buyurtmalari bank hisoblanmaydi.
   function isBankOrder(o) {
     if (!o) return false;
     if (partnerTagOf(normPid(o), normBarcode(o))) return false;
@@ -809,9 +1008,7 @@
       if (!o || typeof o !== 'object') return false;
       if (o.partner === true || o.isPartner === true) return true;
       const typeStr = [o.orderType, o.type, o.deliveryType, o.sourceType]
-        .filter(v => typeof v === 'string')
-        .join(' ')
-        .toUpperCase();
+        .filter(v => typeof v === 'string').join(' ').toUpperCase();
       return /PARTNER|HAMKOR/.test(typeStr);
     });
   }
@@ -893,15 +1090,10 @@
     return list && list.length ? list.map(f => `${f.cell} (${f.qty})`).join(', ') : t('notFoundShort');
   }
 
-  function safeCustomerName(c) {
-    return escHtml(c?.firstName || '');
-  }
-
   // ---------------------------------------------------------------- token
   function decodeJwt(token) {
     try {
-      const base64Url = token.split('.')[1];
-      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+      const base64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
       return JSON.parse(decodeURIComponent(atob(base64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join('')));
     } catch (e) { return null; }
   }
@@ -941,10 +1133,9 @@
   }
 
   function captureDpKeyFromUrl(url) {
-    if (url && url.includes('/delivery-point/')) {
-      const m = url.match(/[?&]dpKey=([^&]+)/);
-      if (m) window.__lastLiveDpKey = m[1];
-    }
+    if (!url || !url.includes('delivery-point')) return;
+    const m = url.match(DP_IN_URL_RE);
+    if (m) window.__lastLiveDpKey = m[1];
   }
 
   function readAuthFromHeaders(h) {
@@ -989,20 +1180,26 @@
     window.__xhrPatched = true;
   }
 
-  async function fetchJson(url, headers, timeoutMs = 20000, retries = 1) {
+  async function fetchJson(url, headers, timeoutMs = 20000, retries = 1, init = null) {
     let lastErr;
     for (let attempt = 0; attempt <= retries; attempt++) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
-        const res = await fetch(url, { headers, signal: ctrl.signal });
+        const res = await fetch(url, Object.assign({ headers, signal: ctrl.signal }, init || {}));
         clearTimeout(timer);
         if (res.status === 401 || res.status === 403) {
           const err = new Error(t('errNoAccess', res.status));
           err.isAccessError = true;
+          err.status = res.status;
           throw err;
         }
-        if (!res.ok) throw new Error(t('errApi', res.status));
+        if (!res.ok) {
+          const err = new Error(t('errApi', res.status));
+          err.status = res.status;
+          try { err.body = (await res.text()).slice(0, 300); } catch (e2) { err.body = ''; }
+          throw err;
+        }
         return await res.json();
       } catch (e) {
         clearTimeout(timer);
@@ -1019,7 +1216,7 @@
     return { 'accept': 'application/json', 'authorization': `Bearer ${token}` };
   }
 
-  // ---------------------------------------------------------------- sahifa sarlavhasi (PVZ va ID)
+  // ---------------------------------------------------------------- PVZ va dpKey: avtomatik aniqlash
   function insideOurUi(el) {
     return !!(el.closest && (el.closest('#uzum-inv-modal') || el.closest('#uzum-inv-btn')));
   }
@@ -1048,50 +1245,34 @@
     return null;
   }
 
-  function detectPvzNameFromHeader() {
+  // PVZ nomi: sahifa sarlavhasi, keyin saqlangan ma'lumotlar. Topilmasa ''.
+  function detectPvzName() {
     const dd = findPvzDropdown();
     if (dd) {
-      const m = dd.textContent.trim().match(/\b([A-Za-zА-Яа-яЁё]{2,8}-\d{1,4})\b/);
+      const m = dd.textContent.trim().match(PVZ_RE);
       if (m) return m[1];
     }
-    const allEls = Array.from(document.querySelectorAll('header *, nav *, div, button, span'));
-    for (const el of allEls) {
+    const els = Array.from(document.querySelectorAll('header *, nav *, div, button, span'));
+    for (const el of els) {
       if (insideOurUi(el)) continue;
       const r = el.getBoundingClientRect();
       if (r.top >= 0 && r.top <= 80 && el.children.length <= 2) {
         const text = el.textContent?.trim() || '';
-        const m = text.match(/\b([A-Za-zА-Яа-яЁё]{2,8}-\d{1,4})\b/);
+        const m = text.match(PVZ_RE);
         if (m && !text.includes('build') && !text.includes('version')) return m[1];
       }
     }
-    return 'ПВЗ';
+    for (const it of readAllStorage(true)) {
+      const v = findDeepAny(it.parsed, ['deliveryPointName', 'pointName', 'dpName']);
+      if (typeof v === 'string') {
+        const m = v.match(PVZ_RE);
+        if (m) return m[1];
+      }
+    }
+    return '';
   }
 
-  function detectLiveDpKey() {
-    try {
-      const resources = performance.getEntriesByType('resource');
-      for (let i = resources.length - 1; i >= 0; i--) {
-        const url = resources[i].name;
-        if (url.includes('/delivery-point/') && url.includes('dpKey=')) {
-          const m = url.match(/[?&]dpKey=([^&]+)/);
-          if (m && m[1]) return m[1];
-        }
-      }
-    } catch (e) {}
-    if (window.__lastLiveDpKey) return window.__lastLiveDpKey;
-    try {
-      const appEl = document.querySelector('#app') || document.querySelector('#root');
-      const pinia = appEl?.__vue_app__?.config?.globalProperties?.$pinia;
-      if (pinia) {
-        const str = JSON.stringify(pinia.state.value);
-        const m = str.match(/"(?:dpKey|deliveryPointKey)":\s*"?(\d+)"?/);
-        if (m && m[1]) return m[1];
-      }
-    } catch (e) {}
-    return null;
-  }
-
-  // Sahifadagi "К выдаче N" sonini qat'iy o'qiydi (aniq topilmasa null)
+  // "К выдаче N" sonini sahifadan o'qiydi (topilmasa null)
   function readIssueCountStrict() {
     const all = Array.from(document.querySelectorAll('*'));
     for (const el of all) {
@@ -1108,34 +1289,93 @@
     return c == null ? '—' : String(c);
   }
 
-  // ---------------------------------------------------------------- dpKey tekshiruvi
-  // Yuklashdan oldin ID WMS'da tekshiriladi. Xato bo'lsa, qoldiqlar yuklanmaydi.
-  async function validateDpKey(dpKey) {
-    if (!dpKey) throw new Error(t('dpEmpty'));
-    if (!DPKEY_RE.test(dpKey)) throw new Error(t('dpFormat'));
+  // dpKey nomzodlari: URL, so'nggi so'rovlar, resurslar, saqlangan ma'lumotlar, Pinia
+  function collectDpKeyCandidates() {
+    const out = [];
+    const add = v => {
+      const s = String(v == null ? '' : v).trim();
+      if (DPKEY_RE.test(s) && !out.includes(s)) out.push(s);
+    };
+    try {
+      const sp = new URLSearchParams(location.search);
+      add(sp.get('dpKey'));
+      add(sp.get('deliveryPointKey'));
+    } catch (e) {}
+    add(window.__lastLiveDpKey);
+    try {
+      const res = performance.getEntriesByType('resource');
+      for (let i = res.length - 1; i >= 0; i--) {
+        const u = res[i].name || '';
+        if (!u.includes('api-wms.uzum.uz')) continue;
+        const m = u.match(DP_IN_URL_RE);
+        if (m) add(m[1]);
+      }
+    } catch (e) {}
+    for (const it of readAllStorage(true)) {
+      for (const m of it.raw.matchAll(DP_IN_TEXT_RE)) add(m[1]);
+    }
+    try {
+      const appEl = document.querySelector('#app') || document.querySelector('#root');
+      const pinia = appEl?.__vue_app__?.config?.globalProperties?.$pinia;
+      if (pinia) for (const m of JSON.stringify(pinia.state.value).matchAll(DP_IN_TEXT_RE)) add(m[1]);
+    } catch (e) {}
+    return out.slice(0, 8);
+  }
 
+  // dpKey WMS da tekshiriladi. Xato bo'lsa ok:false qaytadi, token/ruxsat xatosi tashlanadi.
+  async function probeDpKey(dpKey) {
     const headers = authHeaders();
     let data;
     try {
-      data = await fetchJson(
-        `${API_V3}/orders?page=0&size=1&status=DELIVERED%2CTEMP_DELIVERED&deliveryPointKey=${encodeURIComponent(dpKey)}&sortField=accepted_date&direction=ASC`,
-        headers, 15000, 1
-      );
+      data = await fetchJson(`${API_V3}/orders?page=0&size=1&status=DELIVERED%2CTEMP_DELIVERED&deliveryPointKey=${encodeURIComponent(dpKey)}&sortField=accepted_date&direction=ASC`, headers, 15000, 0);
     } catch (e) {
       if (e && e.isAccessError) throw e;
-      throw new Error(`${t('dpInvalid', dpKey)}\n${e && e.message ? e.message : ''}`.trim());
+      return { ok: false, total: null, exact: false };
     }
-
     const isList = Array.isArray(data) || (data && Array.isArray(data.content));
-    if (!isList) throw new Error(t('dpInvalid', dpKey));
+    if (!isList) return { ok: false, total: null, exact: false };
+    if (!Array.isArray(data) && typeof data.totalElements === 'number') {
+      return { ok: true, total: data.totalElements, exact: true };
+    }
+    return { ok: true, total: Array.isArray(data) ? data.length : data.content.length, exact: false };
+  }
 
-    const total = !Array.isArray(data) && typeof data.totalElements === 'number' ? data.totalElements : null;
-    return { total };
+  // PVZ va dpKey ni avtomatik aniqlaydi. Natija state.activePvzName / state.dpKey da.
+  async function runAutoDetect() {
+    if (state.detecting) return false;
+    state.detecting = true;
+    state.detectStatus = 'busy';
+    state.detectError = '';
+    renderSetup();
+    let pvz = '';
+    let best = null;
+    let errText = '';
+    try {
+      pvz = detectPvzName();
+      if (!pvz) errText = t('pvzNotFound');
+      const pageCount = readIssueCountStrict();
+      for (const k of collectDpKeyCandidates()) {
+        const r = await probeDpKey(k);
+        if (!r.ok) continue;
+        const score = r.exact && pageCount != null && r.total === pageCount ? 3 : (r.total || 0) > 0 ? 2 : 1;
+        if (!best || score > best.score) best = { key: k, score, total: r.total };
+        if (score === 3) break;
+      }
+      if (!best) errText = [errText, t('dpNotFound')].filter(Boolean).join('\n');
+    } catch (e) {
+      errText = (e && e.message) || t('dpNotFound');
+    }
+    state.activePvzName = pvz;
+    state.dpKey = best ? best.key : '';
+    state.detecting = false;
+    state.detectStatus = pvz && best ? 'ok' : 'fail';
+    state.detectError = state.detectStatus === 'fail' ? errText : '';
+    renderSetup();
+    return state.detectStatus === 'ok';
   }
 
   // ---------------------------------------------------------------- ish vaqti
-  // Faol vaqt: ketma-ket harakatlar orasidagi vaqt hisoblanadi. Tanaffus
-  // IDLE_LIMIT_MS dan uzoq bo'lsa, faqat shu chegarasi hisobga olinadi.
+  // Faol vaqt: tanaffus IDLE_LIMIT_MS dan uzoq bo'lsa, faqat chegara hisobga olinadi
   const timing = { startedAt: 0, endedAt: 0, activeMs: 0, lastActivityAt: 0, running: false };
 
   function resetTiming() {
@@ -1183,43 +1423,22 @@
     };
   }
 
-  function timeMetaHtml(scanned) {
-    const tm = timingSnapshot();
-    const hrs = tm.activeMs / 3600000;
-    const speed = tm.activeMs >= 60000 && scanned > 0 ? t('speedVal', Math.round(scanned / hrs)) : t('speedNA');
-    const items = [
-      [t('timeStart'), fmtClock(tm.startedAt)],
-      [t('timeTotal'), fmtDur(tm.totalMs)],
-      [t('timeActive'), fmtDur(tm.activeMs)],
-      [t('timeSpeed'), speed]
-    ];
-    return items.map(([k, v]) => `<span class="uz-chip">${escHtml(k)} <b>${escHtml(v)}</b></span>`).join('');
-  }
-
-  function updateTimerUI() {
-    const a = $('u-timer');
-    if (!a) return;
-    const tm = timingSnapshot();
-    a.textContent = fmtDur(tm.activeMs);
-    const tot = $('u-timer-total');
-    if (tot) tot.textContent = `${t('timeTotal')}: ${fmtDur(tm.totalMs)}`;
-  }
-
   // ---------------------------------------------------------------- sound
   let audioCtx = null;
   function beep(freq = 800, duration = 0.08, type = 'sine') {
-    if (!SOUND_ON) return;
+    if (!S.sound || S.volume <= 0) return;
     try {
       if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       if (audioCtx.state === 'suspended') audioCtx.resume();
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
+      const peak = 0.3 * Math.min(1, S.volume / 100);
       osc.type = type;
       osc.frequency.value = freq;
       osc.connect(gain);
       gain.connect(audioCtx.destination);
       const t0 = audioCtx.currentTime;
-      gain.gain.setValueAtTime(0.3, t0);
+      gain.gain.setValueAtTime(peak, t0);
       gain.gain.exponentialRampToValueAtTime(0.00001, t0 + duration);
       osc.start(t0);
       osc.stop(t0 + duration);
@@ -1232,6 +1451,7 @@
   const soundAcceptance = () => { beep(659, 0.08); setTimeout(() => beep(659, 0.08), 100); };
   const soundReturn = () => { beep(440, 0.12); setTimeout(() => beep(349, 0.15), 130); };
   const soundSurplus = () => beep(220, 0.25, 'sawtooth');
+  const soundWms = () => { beep(740, 0.08); setTimeout(() => beep(988, 0.1), 90); };
   const soundSuccess = () => {
     beep(523, 0.08);
     setTimeout(() => beep(659, 0.08), 90);
@@ -1241,8 +1461,12 @@
 
   // ---------------------------------------------------------------- state
   const state = {
-    activePvzName: 'ПВЗ',
+    activePvzName: '',
     dpKey: '',
+    detectStatus: 'idle',      // idle | busy | ok | fail
+    detectError: '',
+    detecting: false,
+    loading: false,
     totalOrdersCount: 0,
     totalPlanUnits: 0,
     totalScannedUnits: 0,
@@ -1252,17 +1476,22 @@
     factGlobal: {},
     planCellUnits: {},
     factCellUnits: {},
-    acceptanceScans: {},
-    returnScans: {},
-    foreignScans: {},
+    acceptanceScans: {},       // cell -> code -> {orderId, statusText, count}
+    returnScans: {},           // cell -> code -> {orderId, statusText, count}
+    foreignScans: {},          // cell -> code -> qty
+    wmsScans: {},              // cell -> code -> {count, rows, product, inList}
+    productByCode: {},         // code -> product (WMS sku/basic)
+    deliveredIndex: null,      // { sku: skuId -> rows, cargo: cargoPlaceBarcode -> row }
+    acceptanceIndex: null,     // { sku, cargo } — search/acceptance
+    deliveredAt: 0,
+    deliveredLoading: null,
     scannedHistory: [],
     lookupCache: new Map(),
     activeCell: null,
     screen: 'start',
     workScreen: 'start',
     lastReport: null,
-    savedInSession: false,
-    loading: false
+    savedInSession: false
   };
 
   function resetInventoryState() {
@@ -1278,6 +1507,14 @@
     state.acceptanceScans = {};
     state.returnScans = {};
     state.foreignScans = {};
+    state.wmsScans = {};
+    state.productByCode = {};
+    state.deliveredIndex = null;
+    state.deliveredAt = 0;
+    state.deliveredFailAt = 0;
+    state.acceptanceIndex = null;
+    state.acceptanceAt = 0;
+    state.acceptanceFailAt = 0;
     state.scannedHistory = [];
     state.lookupCache = new Map();
     state.activeCell = null;
@@ -1285,23 +1522,23 @@
     state.savedInSession = false;
   }
 
-  // ---------------------------------------------------------------- deep lookup
+  // ---------------------------------------------------------------- WMS: qabul va yetkazish qatorlari
+  // Asosiy manbalar: search/delivered (buyurtmalar) va search/acceptance (qabul).
+  // Taxminiy shipments endpoint'lari faqat WMS da hech qanday yozuvi yo'q kodlar uchun qo'shimcha tekshiruv.
   async function deepLookupShipmentStatus(code) {
-    const cacheKey = code.trim();
-    if (state.lookupCache.has(cacheKey)) return state.lookupCache.get(cacheKey);
+    const cleanKey = 'deep:' + String(code).trim();
+    if (state.lookupCache.has(cleanKey)) return state.lookupCache.get(cleanKey);
 
     let headers;
     try { headers = authHeaders(); } catch (e) { return null; }
     const dpKey = state.dpKey;
     if (!dpKey) return null;
 
-    const cleanCode = encodeURIComponent(cacheKey);
-    const needle = cacheKey.toLowerCase();
+    const cleanCode = encodeURIComponent(String(code).trim());
+    const needle = String(code).trim().toLowerCase();
     const candidateUrls = [
       `${API}/shipments/search?code=${cleanCode}&dpKey=${dpKey}`,
-      `${API}/search-shipments?code=${cleanCode}&dpKey=${dpKey}`,
-      `${API}/shipments/search?query=${cleanCode}&dpKey=${dpKey}`,
-      `${API}/b2c-orders?search=${cleanCode}&dpKey=${dpKey}`
+      `${API}/search-shipments?code=${cleanCode}&dpKey=${dpKey}`
     ];
 
     let result = null;
@@ -1310,40 +1547,116 @@
         const data = await fetchJson(url, headers, 8000, 0);
         const str = JSON.stringify(data).toLowerCase();
         if (!str.includes(needle)) continue;
-
-        if (str.includes('приемк') || str.includes('acceptance') || str.includes('к размещению') || str.includes('размещен')) {
-          const rawObj = Array.isArray(data) ? data[0] : (data.acceptance?.[0] || data.content?.[0] || data);
-          result = {
-            type: 'ACCEPTANCE',
-            orderId: normOrderId(rawObj) || rawObj?.externalId || '',
-            statusText: t('statusAcceptance')
-          };
-          break;
-        }
-
         if (str.includes('отгрузк') || str.includes('завершен') || str.includes('возврат') || str.includes('return') || str.includes('cancel')) {
           const rawObj = Array.isArray(data) ? data[0] : (data.shipment?.[0] || data.returns?.[0] || data.content?.[0] || data);
-          result = {
-            type: 'RETURN',
-            orderId: normOrderId(rawObj) || '',
-            statusText: t('statusReturn')
-          };
+          result = { type: 'RETURN', orderId: normOrderId(rawObj) || '', statusText: t('statusReturn') };
           break;
         }
       } catch (e) {
         if (e && e.isAccessError) break;
       }
     }
-
-    state.lookupCache.set(cacheKey, result);
+    state.lookupCache.set(cleanKey, result);
     return result;
   }
 
+  // Shtrixkod -> tovar (nomi, SKU ID, rasm, narx, qoldiq). 404 bo'lsa null.
+  async function fetchSkuBasic(code) {
+    const data = await fetchJson(`${API_SKU}?barcode=${encodeURIComponent(code)}`, authHeaders(), 8000, 0);
+    const p = Array.isArray(data) ? data[0] : data;
+    if (!p || typeof p !== 'object' || p.id == null) return null;
+    return {
+      id: String(p.id),
+      productId: p.productId,
+      title: p.title || p.fullName || '',
+      fullName: p.fullName || '',
+      description: p.description || '',
+      imageUrl: p.imageUrl || '',
+      sellPrice: p.sellPrice,
+      qtyAvailable: p.quantityAvailable,
+      barcode: code
+    };
+  }
+
+  // Tovar bo'yicha WMS qidiruv. Sahifa shunday so'rov yuboradi: POST, tanasi {barcode, dpKey}.
+  // baseUrl: API_DELIVERED (shu PVZ dagi yetkazilgan qatorlar) yoki API_ACCEPTANCE (qabul qatorlari).
+  async function searchWmsRows(baseUrl, code) {
+    if (!state.dpKey) throw new Error('dpKey aniqlanmagan');
+    const hdr = Object.assign({}, authHeaders(), { 'content-type': 'application/json' });
+    const body = JSON.stringify({ barcode: String(code), dpKey: String(state.dpKey) });
+    const data = await fetchJson(`${baseUrl}?page=0&size=${DELIVERED_PAGE}`, hdr, 15000, 1, { method: 'POST', body });
+    return Array.isArray(data) ? data : ((data && data.content) || []);
+  }
+
+  function wmsErrText(e) {
+    if (!e) return 'unknown';
+    if (e.name === 'AbortError') return 'timeout';
+    const body = e.body ? ' → ' + e.body : '';
+    return String(e.message || e) + body;
+  }
+
+  // Kod bo'yicha WMS: shu PVZ dagi yetkazilgan (delivered) va qabuldagi (acceptance) qatorlar.
+  // { failed: true, reasons } — so'rov xato bergan va hech narsa topilmagan.
+  // Bo'sh natija (xatosiz) — tovar WMS da yo'q, ya'ni chet tovar bo'lishi mumkin.
+  async function lookupWms(code) {
+    const key = 'wms:' + code;
+    const cached = state.lookupCache.get(key);
+    if (cached && Date.now() - cached._at < DELIVERED_TTL) return cached;
+
+    let delivRows = [];
+    let accRows = [];
+    let dErr = '';
+    let aErr = '';
+    try { delivRows = await searchWmsRows(API_DELIVERED, code); } catch (e) { dErr = wmsErrText(e); }
+    try { accRows = await searchWmsRows(API_ACCEPTANCE, code); } catch (e) { aErr = wmsErrText(e); }
+
+    if (!delivRows.length && !accRows.length && (dErr || aErr)) {
+      const reasons = [];
+      if (dErr) reasons.push('delivered: ' + dErr);
+      if (aErr) reasons.push('acceptance: ' + aErr);
+      return { failed: true, reasons };
+    }
+
+    let product = null;
+    try { product = await fetchSkuBasic(code); } catch (e) { product = null; }
+    if (product) state.productByCode[code] = product;
+
+    const byCargo = delivRows.concat(accRows).some(r => String(r.cargoPlaceBarcode || '') === String(code));
+    const res = { product, delivered: delivRows, accepted: accRows, byCargo, _at: Date.now() };
+    state.lookupCache.set(key, res);
+    return res;
+  }
+
+  function imgOf(code) {
+    const p = state.productByCode[code];
+    return (p && p.imageUrl) || '';
+  }
+
+  function productTitle(code) {
+    const p = state.productByCode[code];
+    return (p && p.title) || '';
+  }
+
+  // Yetkazilgan qatorlar ichidan hali to'lmagan (reja bor) buyurtmani tanlaydi.
+  // Avval joriy katak mos keladigan buyurtma tanlanadi.
+  function pickOrderFromRows(rows, cell) {
+    const nc = normCell(cell);
+    let fallback = null;
+    for (const r of rows) {
+      const oid = String(r.b2cOrderId ?? '');
+      const o = state.ordersMap[oid];
+      if (!o) continue;
+      if ((state.factGlobal[oid] || 0) >= o.planQty) continue;
+      const cellMatch = Object.keys(o.cells).some(c => normCell(c) === nc) || normCell(String(r.cellId ?? '')) === nc;
+      if (cellMatch) return oid;
+      if (!fallback) fallback = oid;
+    }
+    return fallback;
+  }
+
   // ---------------------------------------------------------------- load data
-  async function loadInventoryData(onProgress) {
+  async function loadInventoryData(dpKey, onProgress) {
     onProgress(t('loadAuth'));
-    const dpKey = state.dpKey;
-    if (!dpKey) throw new Error(t('errNoDpKey'));
     authHeaders();
 
     // 1) Buyurtmalar ro'yxati (UZUM BANK va SX/RX ham shu yerda)
@@ -1351,12 +1664,11 @@
     const size = 100;
     const orderHeaders = [];
     const seenKeys = new Set();
-
     onProgress(t('loadList', dpKey));
 
     while (page < 500) {
       const data = await fetchJson(
-        `${API_V3}/orders?page=${page}&size=${size}&status=DELIVERED%2CTEMP_DELIVERED&deliveryPointKey=${dpKey}&sortField=accepted_date&direction=ASC`,
+        `${API_V3}/orders?page=${page}&size=${size}&status=DELIVERED%2CTEMP_DELIVERED&deliveryPointKey=${encodeURIComponent(dpKey)}&sortField=accepted_date&direction=ASC`,
         authHeaders(), 30000, 2
       );
       const content = Array.isArray(data) ? data : (data.content || []);
@@ -1366,25 +1678,21 @@
         seenKeys.add(key);
         orderHeaders.push(o);
       });
-
-      let last;
-      if (Array.isArray(data)) last = content.length < size;
-      else if (typeof data.last === 'boolean') last = data.last;
-      else last = content.length < size;
-
+      const last = Array.isArray(data) ? content.length < size : (typeof data.last === 'boolean' ? data.last : content.length < size);
       page++;
       onProgress(t('loadCollected', orderHeaders.length));
       if (last || content.length === 0) break;
     }
 
     resetInventoryState();
+    state.dpKey = dpKey;
     state.totalOrdersCount = orderHeaders.length;
 
     const headerMap = {};
     orderHeaders.forEach(h => { headerMap[normOrderId(h)] = h; });
     const orderIds = orderHeaders.map(h => normOrderId(h));
 
-    // 2) Mahsulot tarkibi faqat oddiy buyurtmalar uchun so'raladi
+    // 2) Mahsulot tarkibi faqat oddiy buyurtmalar uchun
     const itemIds = orderIds.filter(id => isItemable(headerMap[id]));
     const chunkSize = 25;
     const itemsMap = {};
@@ -1438,8 +1746,7 @@
           uniq.add(String(parseInt(m[1], 10)));
         }
       }
-
-      const addCargo = (arr) => {
+      const addCargo = arr => {
         if (!Array.isArray(arr)) return;
         arr.forEach(c => {
           const code = typeof c === 'object' ? c?.barcode : c;
@@ -1466,7 +1773,6 @@
         const cell = extractCell(it, withItems, header);
         itemsQty += qty;
         cells[cell] = (cells[cell] || 0) + qty;
-
         const sku = String(it.skuBarcode || it.barcode || '').trim();
         if (sku) {
           skuCodes.add(sku);
@@ -1479,12 +1785,9 @@
 
       // UZUM BANK yoki items bo'sh: reja 1 dona, katak buyurtma darajasidan
       if (itemsQty === 0) itemsQty = 1;
-      if (Object.keys(cells).length === 0) {
-        cells[extractCell(header, withItems)] = itemsQty;
-      }
+      if (Object.keys(cells).length === 0) cells[extractCell(header, withItems)] = itemsQty;
 
       const realCells = Object.keys(cells).filter(c => !isNoCell(c));
-
       state.ordersMap[orderIdStr] = {
         orderId: orderIdStr,
         pid: pidShown,
@@ -1507,7 +1810,6 @@
         if (!state.skuIndex[s]) state.skuIndex[s] = [];
         state.skuIndex[s].push(orderIdStr);
       });
-
       Object.entries(cells).forEach(([cell, qty]) => {
         if (!state.planCellUnits[cell]) state.planCellUnits[cell] = {};
         state.planCellUnits[cell][orderIdStr] = (state.planCellUnits[cell][orderIdStr] || 0) + qty;
@@ -1517,12 +1819,9 @@
 
     Object.keys(state.planCellUnits).forEach(c => { state.factCellUnits[c] = {}; });
 
-    if (failedOrders > 0) {
-      const ok = confirm(t('confirmFailed', failedOrders));
-      if (!ok) {
-        resetInventoryState();
-        throw new Error(t('errLoadCancelled'));
-      }
+    if (failedOrders > 0 && !confirm(t('confirmFailed', failedOrders))) {
+      resetInventoryState();
+      throw new Error(t('errLoadCancelled'));
     }
   }
 
@@ -1530,7 +1829,6 @@
   function resolveBarcode(code, cell) {
     code = code.trim();
     if (!code) return null;
-
     if (state.codeToOrderId[code]) return { orderId: state.codeToOrderId[code], viaSku: false };
 
     const mCargo = code.match(/^10-(\d{10})-\d+$/);
@@ -1538,7 +1836,6 @@
       const extractedId = String(parseInt(mCargo[1], 10));
       if (state.ordersMap[extractedId]) return { orderId: extractedId, viaSku: false };
     }
-
     if (/^\d{8,12}$/.test(code)) {
       const cleanNum = String(parseInt(code, 10));
       if (state.ordersMap[cleanNum]) return { orderId: cleanNum, viaSku: false };
@@ -1553,9 +1850,7 @@
     }
 
     for (const [knownCode, orderId] of Object.entries(state.codeToOrderId)) {
-      if (knownCode.length >= 8 && code.startsWith(knownCode)) {
-        return { orderId, viaSku: false };
-      }
+      if (knownCode.length >= 8 && code.startsWith(knownCode)) return { orderId, viaSku: false };
     }
     return null;
   }
@@ -1589,71 +1884,117 @@
       state.activeCell = canonicalCell(code);
       if (!state.factCellUnits[state.activeCell]) state.factCellUnits[state.activeCell] = {};
       soundCell();
-      updateScannerUI(code, 'CELL', t('hintScanItems'));
+      updateScannerUI(code, 'CELL', t('hintScanItems'), null);
       return;
     }
 
     const cell = state.activeCell;
     if (!cell) {
       soundSurplus();
-      updateScannerUI(code, 'INFO', t('msgNeedCell'));
+      updateScannerUI(code, 'INFO', t('msgNeedCell'), null);
       return;
     }
 
+    // 1) Ro'yxatdagi buyurtma (mahalliy)
     const resolved = resolveBarcode(code, cell);
     if (resolved) {
       const { orderId, viaSku, full } = resolved;
       const order = state.ordersMap[orderId];
       const alreadyFull = full || (state.factGlobal[orderId] || 0) >= order.planQty;
-
       if ((!viaSku && order.scannedCodes.has(code)) || alreadyFull) {
         soundDuplicate();
-        updateScannerUI(code, 'INFO', t('msgAlreadyFull', order.pid || orderId));
+        updateScannerUI(code, 'INFO', t('msgAlreadyFull', order.pid || orderId), null);
         return;
       }
-
       if (!state.factCellUnits[cell]) state.factCellUnits[cell] = {};
       if (!viaSku) order.scannedCodes.add(code);
       state.factCellUnits[cell][orderId] = (state.factCellUnits[cell][orderId] || 0) + 1;
       state.factGlobal[orderId] = (state.factGlobal[orderId] || 0) + 1;
       state.totalScannedUnits++;
       state.scannedHistory.push({ cell, code, type: 'ORDER', orderId });
-
       soundOk();
-      updateScannerUI(code, 'OK', t('msgAccepted', order.pid || orderId, order.customer?.firstName || ''));
+      updateScannerUI(code, 'OK', t('msgAccepted', order.pid || orderId, order.customer?.firstName || ''), state.productByCode[code] || null);
       return;
     }
 
-    updateScannerUI(code, 'SEARCH', t('msgSearching'));
-    const deep = await deepLookupShipmentStatus(code);
+    updateScannerUI(code, 'SEARCH', t('msgSearching'), null);
 
-    if (deep && deep.type === 'ACCEPTANCE') {
-      if (!state.acceptanceScans[cell]) state.acceptanceScans[cell] = {};
-      if (state.acceptanceScans[cell][code]) {
-        soundDuplicate();
-        updateScannerUI(code, 'INFO', t('msgAcceptanceDup'));
+    // 2) WMS: shu PVZ dagi yetkazilgan va qabuldagi yozuvlar
+    const info = S.autoLookup ? await lookupWms(code) : null;
+
+    if (info && info.failed) {
+      soundDuplicate();
+      console.warn('[uzum-inv] WMS xato', code, info.reasons);
+      updateScannerUI(code, 'INFO', t('msgWmsFailed') + ' ' + (info.reasons || []).join(' | '), null);
+      return;
+    }
+
+    // 2a) Yetkazilgan (delivered) yozuv bor — bu tovar shu PVZ ga tegishli, "chet" emas
+    if (info && info.delivered.length) {
+      const oid = pickOrderFromRows(info.delivered, cell);
+      if (oid) {
+        const order = state.ordersMap[oid];
+        if (!state.factCellUnits[cell]) state.factCellUnits[cell] = {};
+        state.factCellUnits[cell][oid] = (state.factCellUnits[cell][oid] || 0) + 1;
+        state.factGlobal[oid] = (state.factGlobal[oid] || 0) + 1;
+        state.totalScannedUnits++;
+        state.scannedHistory.push({ cell, code, type: 'ORDER', orderId: oid, viaWms: true });
+        soundOk();
+        updateScannerUI(code, 'OK', t('msgWmsMatched', order.pid || oid, (info.product && info.product.title) || ''), info.product || null);
         return;
       }
-      state.acceptanceScans[cell][code] = { orderId: deep.orderId, statusText: deep.statusText, count: 1 };
+    }
+
+    // 2b) Qabul (acceptance) yozuvi bor — buyurtmasiz qabul sahifasiga
+    if (info && info.accepted.length) {
+      if (!state.acceptanceScans[cell]) state.acceptanceScans[cell] = {};
+      const prev = state.acceptanceScans[cell][code];
+      if (info.byCargo && prev) {
+        soundDuplicate();
+        updateScannerUI(code, 'INFO', t('msgAcceptanceDup'), info.product || null);
+        return;
+      }
+      const row = info.accepted[0];
+      if (prev) {
+        prev.count++;
+      } else {
+        state.acceptanceScans[cell][code] = { orderId: String(row.b2cOrderId ?? ''), statusText: t('statusAcceptance'), count: 1 };
+      }
       state.totalScannedUnits++;
       state.scannedHistory.push({ cell, code, type: 'ACCEPTANCE' });
       soundAcceptance();
-      updateScannerUI(code, 'ACCEPTANCE', t('msgAcceptanceHint'));
+      updateScannerUI(code, 'ACCEPTANCE', t('msgAcceptanceHint'), info.product || null);
       return;
     }
 
+    // 2c) Yetkazilgan, lekin buyurtmasi PVZ ro'yxatida yo'q: WMS sahifasi (qabul emas)
+    if (info && info.delivered.length) {
+      const inList = info.delivered.some(r => state.ordersMap[String(r.b2cOrderId)]);
+      if (!state.wmsScans[cell]) state.wmsScans[cell] = {};
+      const w = state.wmsScans[cell][code] ||
+        (state.wmsScans[cell][code] = { count: 0, rows: info.delivered, product: info.product || null, inList });
+      w.count++;
+      state.totalScannedUnits++;
+      state.scannedHistory.push({ cell, code, type: 'WMS' });
+      soundWms();
+      updateScannerUI(code, 'WMS', inList ? t('msgWmsFull') : t('msgWmsUnlisted'), info.product || null);
+      return;
+    }
+
+    // 3) WMS da hech qanday yozuv yo'q: qaytarish holatini tekshirish, so'ng chet tovar
+    const deep = S.autoLookup ? await deepLookupShipmentStatus(code) : null;
     if (deep && deep.type === 'RETURN') {
       if (!state.returnScans[cell]) state.returnScans[cell] = {};
       if (state.returnScans[cell][code]) {
         soundDuplicate();
-        updateScannerUI(code, 'INFO', t('msgReturnDup'));
+        updateScannerUI(code, 'INFO', t('msgReturnDup'), null);
         return;
       }
       state.returnScans[cell][code] = { orderId: deep.orderId, statusText: deep.statusText, count: 1 };
       state.totalScannedUnits++;
       state.scannedHistory.push({ cell, code, type: 'RETURN' });
       soundReturn();
-      updateScannerUI(code, 'RETURN', t('msgReturnHint'));
+      updateScannerUI(code, 'RETURN', t('msgReturnHint'), (info && info.product) || null);
       return;
     }
 
@@ -1662,12 +2003,12 @@
     state.totalScannedUnits++;
     state.scannedHistory.push({ cell, code, type: 'FOREIGN' });
     soundSurplus();
-    updateScannerUI(code, 'FOREIGN', t('msgForeignHint'));
+    updateScannerUI(code, 'FOREIGN', info && info.product ? t('msgForeignKnown') : t('msgForeignHint'), (info && info.product) || null);
   }
 
   function undoLastScan() {
     if (state.scannedHistory.length === 0) {
-      updateScannerUI(null, 'INFO', t('msgNothingToUndo'));
+      updateScannerUI(null, 'INFO', t('msgNothingToUndo'), null);
       return;
     }
     const last = state.scannedHistory.pop();
@@ -1683,7 +2024,11 @@
         if (cf[last.orderId] <= 0) delete cf[last.orderId];
       }
     } else if (last.type === 'ACCEPTANCE') {
-      if (state.acceptanceScans[last.cell]) delete state.acceptanceScans[last.cell][last.code];
+      const a = state.acceptanceScans[last.cell] && state.acceptanceScans[last.cell][last.code];
+      if (a) {
+        a.count--;
+        if (a.count <= 0) delete state.acceptanceScans[last.cell][last.code];
+      }
     } else if (last.type === 'RETURN') {
       if (state.returnScans[last.cell]) delete state.returnScans[last.cell][last.code];
     } else if (last.type === 'FOREIGN') {
@@ -1692,8 +2037,14 @@
         f[last.code]--;
         if (f[last.code] <= 0) delete f[last.code];
       }
+    } else if (last.type === 'WMS') {
+      const w = state.wmsScans[last.cell] && state.wmsScans[last.cell][last.code];
+      if (w) {
+        w.count--;
+        if (w.count <= 0) delete state.wmsScans[last.cell][last.code];
+      }
     }
-    updateScannerUI(null, 'INFO', t('msgUndone', last.code));
+    updateScannerUI(null, 'INFO', t('msgUndone', last.code), null);
   }
 
   // ---------------------------------------------------------------- report
@@ -1708,20 +2059,11 @@
 
   function buildReport() {
     const report = {
-      pureShortages: [],
-      mismatchedCells: [],
-      inAcceptance: [],
-      canceledReturns: [],
-      pureSurplus: [],
-      partnerOrders: [],
-      totalShortageUnits: 0,
-      totalMismatchUnits: 0,
-      totalAcceptanceUnits: 0,
-      totalReturnUnits: 0,
-      totalSurplusUnits: 0,
-      totalPartnerUnits: 0
+      pureShortages: [], mismatchedCells: [], inAcceptance: [], canceledReturns: [],
+      pureSurplus: [], wmsUnlisted: [], partnerOrders: [],
+      totalShortageUnits: 0, totalMismatchUnits: 0, totalAcceptanceUnits: 0,
+      totalReturnUnits: 0, totalSurplusUnits: 0, totalPartnerUnits: 0, totalWmsUnits: 0
     };
-
     const skuOf = order => (order.itemSkus.length ? order.itemSkus[0].sku : `10-${order.orderId.padStart(10, '0')}-1`);
 
     Object.entries(state.ordersMap).forEach(([orderId, order]) => {
@@ -1738,18 +2080,12 @@
         });
       }
       const misQty = misByCell.reduce((a, m) => a + m.count, 0);
-
       const base = {
-        orderId,
-        pid: order.pid,
-        kind: order.kind,
-        tag: order.tag,
-        sku: skuOf(order),
-        expectedCell: order.expectedCell,
+        orderId, pid: order.pid, kind: order.kind, tag: order.tag,
+        sku: skuOf(order), expectedCell: order.expectedCell,
         customer: safeCustomer(order.customer)
       };
 
-      // Hamkor (SX/RX) buyurtmalari alohida bo'limda
       if (order.kind === 'PARTNER') {
         let status = 'OK';
         if (short > 0 && misQty > 0) status = 'BOTH';
@@ -1759,7 +2095,6 @@
         report.partnerOrders.push({ ...base, planQty: order.planQty, factQty: fact, short, misQty, status, found });
         return;
       }
-
       if (short > 0) {
         report.totalShortageUnits += short;
         report.pureShortages.push({ ...base, missingCount: short });
@@ -1776,21 +2111,33 @@
     Object.entries(state.acceptanceScans).forEach(([cell, items]) => {
       Object.entries(items).forEach(([code, d]) => {
         report.totalAcceptanceUnits += d.count;
-        report.inAcceptance.push({ code, orderId: d.orderId, foundCell: cell, count: d.count, statusText: d.statusText });
+        report.inAcceptance.push({ code, orderId: d.orderId, foundCell: cell, count: d.count, statusText: d.statusText, title: productTitle(code), imageUrl: imgOf(code) });
       });
     });
-
     Object.entries(state.returnScans).forEach(([cell, items]) => {
       Object.entries(items).forEach(([code, d]) => {
         report.totalReturnUnits += d.count;
-        report.canceledReturns.push({ code, orderId: d.orderId, foundCell: cell, count: d.count, statusText: d.statusText });
+        report.canceledReturns.push({ code, orderId: d.orderId, foundCell: cell, count: d.count, statusText: d.statusText, title: productTitle(code) });
       });
     });
-
     Object.entries(state.foreignScans).forEach(([cell, items]) => {
       Object.entries(items).forEach(([code, qty]) => {
         report.totalSurplusUnits += qty;
-        report.pureSurplus.push({ code, qty, foundCell: cell });
+        report.pureSurplus.push({ code, qty, foundCell: cell, title: productTitle(code) });
+      });
+    });
+    Object.entries(state.wmsScans).forEach(([cell, items]) => {
+      Object.entries(items).forEach(([code, d]) => {
+        report.totalWmsUnits += d.count;
+        const seen = new Set();
+        const refs = [];
+        d.rows.forEach(r => {
+          const oid = String(r.b2cOrderId);
+          if (seen.has(oid)) return;
+          seen.add(oid);
+          refs.push({ orderId: oid, cellId: String(r.cellId ?? ''), status: r.status || '' });
+        });
+        report.wmsUnlisted.push({ code, foundCell: cell, count: d.count, title: productTitle(code), inList: d.inList, refs, imageUrl: imgOf(code) });
       });
     });
 
@@ -1798,7 +2145,7 @@
     return report;
   }
 
-  // ---------------------------------------------------------------- telegram (fon)
+  // ---------------------------------------------------------------- telegram
   function buildTelegramText(entry) {
     const s = entry.stats || {};
     const tm = entry.timing || { totalMs: 0, activeMs: 0 };
@@ -1822,7 +2169,32 @@
     ].join('\n');
   }
 
-  // Excel faylni bitta chat ID ga multipart orqali yuboradi
+  function checkTelegramConfigSync() {
+    const token = getTgToken();
+    if (!token) return t('tgNeedToken');
+    if (!TG_TOKEN_RE.test(token)) return t('tgBadToken', TG_BOT_PREFIX);
+    if (!getTgChats().length) return t('tgNeedChat');
+    if (getTgChats().some(c => !TG_CHAT_RE.test(c))) return t('tgBadChat');
+    return '';
+  }
+
+  // Token haqiqiyligi (getMe) tekshiriladi
+  async function checkTelegramConfig() {
+    const syncErr = checkTelegramConfigSync();
+    if (syncErr) return syncErr;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      const res = await fetch(`https://api.telegram.org/bot${getTgToken()}/getMe`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      const j = await res.json().catch(() => null);
+      if (!res.ok || !j || !j.ok) return t('tgCheckFail');
+    } catch (e) {
+      return t('tgCheckFail');
+    }
+    return '';
+  }
+
   async function sendTgDocTo(token, chatId, blob, filename, caption) {
     const url = `https://api.telegram.org/bot${token}/sendDocument`;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1838,13 +2210,12 @@
         if (res.ok) return true;
       } catch (e) {
         clearTimeout(timer);
-        console.warn('[uzum-inv] telegram attempt failed', e && e.message);
       }
     }
     return false;
   }
 
-  // Excel fayl barcha chat ID larga yuboriladi. Muvaffaqiyatli yuborilganlar soni qaytadi.
+  // Excel barcha chat ID larga yuboriladi. Muvaffaqiyatli yuborilganlar soni qaytadi.
   async function sendTelegramReport(blob, filename, caption) {
     const token = getTgToken();
     const chats = getTgChats();
@@ -1854,7 +2225,8 @@
   }
 
   // ---------------------------------------------------------------- xlsx (kutubxonasiz)
-  function createRealXlsxBlob(sheets) {
+  function createRealXlsxBlob(sheets, media) {
+    const mediaList = Array.isArray(media) ? media : [];
     const encoder = new TextEncoder();
     const crcTable = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
@@ -1882,54 +2254,89 @@
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
+    const HDR = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+    const PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+    const DOC_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+    // Rasmli varaqlar uchun drawing raqamlari
+    const drawingNoOf = {};
+    let drawingCount = 0;
+    sheets.forEach((s, idx) => { if (s.images && s.images.length) drawingNoOf[idx] = ++drawingCount; });
+
     const files = [];
-    let ct = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`;
+    let ct = `${HDR}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>`;
+    if (mediaList.length) ct += `<Default Extension="png" ContentType="image/png"/>`;
+    ct += `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`;
     sheets.forEach((_, idx) => { ct += `<Override PartName="/xl/worksheets/sheet${idx + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`; });
+    Object.values(drawingNoOf).forEach(dn => { ct += `<Override PartName="/xl/drawings/drawing${dn}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`; });
     ct += `</Types>`;
     files.push({ name: '[Content_Types].xml', data: ct });
-
     files.push({
       name: '_rels/.rels',
-      data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`
+      data: `${HDR}<Relationships xmlns="${PKG_REL_NS}"><Relationship Id="rId1" Type="${DOC_REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>`
     });
 
-    let wbRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`;
-    sheets.forEach((_, idx) => { wbRels += `<Relationship Id="rId${idx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${idx + 1}.xml"/>`; });
+    let wbRels = `${HDR}<Relationships xmlns="${PKG_REL_NS}">`;
+    sheets.forEach((_, idx) => { wbRels += `<Relationship Id="rId${idx + 1}" Type="${DOC_REL}/worksheet" Target="worksheets/sheet${idx + 1}.xml"/>`; });
     wbRels += `</Relationships>`;
     files.push({ name: 'xl/_rels/workbook.xml.rels', data: wbRels });
 
-    let wb = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>`;
+    let wb = `${HDR}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${DOC_REL}"><sheets>`;
     sheets.forEach((s, idx) => { wb += `<sheet name="${esc(s.name).slice(0, 31)}" sheetId="${idx + 1}" r:id="rId${idx + 1}"/>`; });
     wb += `</sheets></workbook>`;
     files.push({ name: 'xl/workbook.xml', data: wb });
 
     sheets.forEach((s, idx) => {
-      let ws = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">\n`;
+      const dn = drawingNoOf[idx];
+      let ws = `${HDR}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${DOC_REL}">\n`;
       if (s.cols && Array.isArray(s.cols)) {
         ws += `<cols>\n`;
-        s.cols.forEach((w, cIdx) => {
-          ws += `<col min="${cIdx + 1}" max="${cIdx + 1}" width="${w}" customWidth="1"/>\n`;
-        });
+        s.cols.forEach((w, cIdx) => { ws += `<col min="${cIdx + 1}" max="${cIdx + 1}" width="${w}" customWidth="1"/>\n`; });
         ws += `</cols>\n`;
       }
       ws += `<sheetData>\n`;
       s.rows.forEach((row, rIdx) => {
         const rowNum = rIdx + 1;
-        ws += `<row r="${rowNum}">`;
+        const ht = s.rowHeights ? s.rowHeights[rIdx] : 0;
+        ws += `<row r="${rowNum}"${ht ? ` ht="${ht}" customHeight="1"` : ''}>`;
         row.forEach((val, cIdx) => {
           if (val === '' || val === null || val === undefined) return;
           const ref = colName(cIdx) + rowNum;
           if (typeof val === 'number' && isFinite(val)) {
             ws += `<c r="${ref}"><v>${val}</v></c>`;
+          } else if (typeof val === 'object' && val.f) {
+            ws += `<c r="${ref}" t="str"><f>${esc(val.f)}</f><v>${esc(val.v)}</v></c>`;
           } else {
             ws += `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(val)}</t></is></c>`;
           }
         });
         ws += `</row>\n`;
       });
-      ws += `</sheetData>\n</worksheet>`;
+      ws += `</sheetData>\n`;
+      if (dn) ws += `<drawing r:id="rId1"/>\n`;
+      ws += `</worksheet>`;
       files.push({ name: `xl/worksheets/sheet${idx + 1}.xml`, data: ws });
+
+      if (dn) {
+        const emu = px => Math.round(px * 9525);
+        let dx = `${HDR}<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${DOC_REL}">`;
+        let drels = `${HDR}<Relationships xmlns="${PKG_REL_NS}">`;
+        s.images.forEach((im, k) => {
+          const rid = `rId${k + 1}`;
+          const cx = emu(im.w);
+          const cy = emu(im.h);
+          dx += `<xdr:oneCellAnchor><xdr:from><xdr:col>${im.col}</xdr:col><xdr:colOff>57150</xdr:colOff><xdr:row>${im.row}</xdr:row><xdr:rowOff>57150</xdr:rowOff></xdr:from><xdr:ext cx="${cx}" cy="${cy}"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${k + 2}" name="Image ${k + 1}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
+          drels += `<Relationship Id="${rid}" Type="${DOC_REL}/image" Target="../media/image${im.mediaNo}.png"/>`;
+        });
+        dx += `</xdr:wsDr>`;
+        drels += `</Relationships>`;
+        files.push({ name: `xl/drawings/drawing${dn}.xml`, data: dx });
+        files.push({ name: `xl/drawings/_rels/drawing${dn}.xml.rels`, data: drels });
+        files.push({ name: `xl/worksheets/_rels/sheet${idx + 1}.xml.rels`, data: `${HDR}<Relationships xmlns="${PKG_REL_NS}"><Relationship Id="rId1" Type="${DOC_REL}/drawing" Target="../drawings/drawing${dn}.xml"/></Relationships>` });
+      }
     });
+
+    mediaList.forEach(m => files.push({ name: `xl/media/${m.name}`, bytes: m.bytes }));
 
     const DOS_TIME = 0;
     const DOS_DATE = 0x21;
@@ -1939,10 +2346,9 @@
 
     files.forEach(f => {
       const nameBytes = encoder.encode(f.name);
-      const dataBytes = encoder.encode(f.data);
+      const dataBytes = f.bytes ? f.bytes : encoder.encode(f.data);
       const crc = getCrc(dataBytes);
       const size = dataBytes.length;
-
       const lh = new Uint8Array(30 + nameBytes.length);
       const dv = new DataView(lh.buffer);
       dv.setUint32(0, 0x04034b50, true);
@@ -1957,7 +2363,6 @@
       dv.setUint16(26, nameBytes.length, true);
       dv.setUint16(28, 0, true);
       lh.set(nameBytes, 30);
-
       parts.push(lh);
       parts.push(dataBytes);
       fileEntries.push({ nameBytes, crc, size, offset });
@@ -1966,7 +2371,6 @@
 
     const centralDirOffset = offset;
     let centralDirSize = 0;
-
     fileEntries.forEach(fe => {
       const cdh = new Uint8Array(46 + fe.nameBytes.length);
       const dv = new DataView(cdh.buffer);
@@ -2007,8 +2411,8 @@
     return new Blob(parts, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   }
 
-  // Excel faylni tayyorlaydi (yuklamaydi). { blob, filename } qaytaradi.
-  function buildCleanXlsxFile(reportData, auditMeta) {
+  // Excel faylni tayyorlaydi (yuklamaydi). Ikki varaq: akt va buyurtmasiz qabul.
+  function buildCleanXlsxFile(reportData, auditMeta, imgs) {
     refreshLocale();
     const report = reportData || state.lastReport || buildReport();
     const m = auditMeta || {};
@@ -2023,8 +2427,8 @@
     const totalScanned = m.totalScanned ?? state.totalScannedUnits;
     const partners = report.partnerOrders || [];
     const partnerIssues = partners.filter(p => p.status !== 'OK');
-
-    // Vaqt: tarixdan olinsa o'sha yozuv, joriy ko'rinishda hozirgi sessiya
+    const acc = report.inAcceptance || [];
+    const wms = report.wmsUnlisted || [];
     const tm = auditMeta ? (auditMeta.timing || null) : (timing.startedAt ? timingSnapshot() : null);
 
     const rows = [];
@@ -2033,7 +2437,6 @@
     rows.push([t('xMgr'), t('mgrName'), '', t('xStatus'), t('xStatusDone')]);
     rows.push([t('xAuditor'), auditor]);
     rows.push([]);
-
     rows.push([t('xSummary')]);
     rows.push([t('xHdrInd'), t('xHdrQty'), t('xHdrStatus')]);
     rows.push([t('xSumOrders'), totalOrders, t('xStPlanToIssue')]);
@@ -2041,7 +2444,7 @@
     rows.push([t('xSumScanned'), totalScanned, t('xStFact')]);
     rows.push([t('xSumShort'), report.pureShortages.length, t('xStShort', report.totalShortageUnits)]);
     rows.push([t('xSumMis'), report.mismatchedCells.length, t('xStMis', report.totalMismatchUnits)]);
-    rows.push([t('xSumAcc'), report.inAcceptance.length, t('xStAcc', report.totalAcceptanceUnits)]);
+    rows.push([t('xSumAcc'), acc.length + wms.length, t('xStAccSheet')]);
     rows.push([t('xSumRet'), report.canceledReturns.length, t('xStRet', report.totalReturnUnits)]);
     rows.push([t('xSumSur'), report.pureSurplus.length, t('xStSur', report.totalSurplusUnits)]);
     rows.push([t('xSumPartner'), partnerIssues.length, t('xStPartner', report.totalPartnerUnits || 0)]);
@@ -2053,9 +2456,8 @@
     rows.push([]);
 
     rows.push([t('xS1')]);
-    if (report.pureShortages.length === 0) {
-      rows.push([t('xOkShort')]);
-    } else {
+    if (report.pureShortages.length === 0) rows.push([t('xOkShort')]);
+    else {
       rows.push(t('xHdrS1'));
       report.pureShortages.forEach((r, idx) => {
         rows.push([idx + 1, pidText(r), r.orderId, r.sku, `-${t('pcs', r.missingCount)}`, cellLabel(r.expectedCell), t('xNotFound'), fullName(r.customer), r.customer?.phone || t('noName')]);
@@ -2064,9 +2466,8 @@
     rows.push([]);
 
     rows.push([t('xS2')]);
-    if (report.mismatchedCells.length === 0) {
-      rows.push([t('xOkMis')]);
-    } else {
+    if (report.mismatchedCells.length === 0) rows.push([t('xOkMis')]);
+    else {
       rows.push(t('xHdrS2'));
       report.mismatchedCells.forEach((r, idx) => {
         rows.push([idx + 1, pidText(r), r.orderId, r.sku, t('pcs', r.count), cellLabel(r.expectedCell), r.actualCell, fullName(r.customer), t('xActS2', r.actualCell)]);
@@ -2075,20 +2476,8 @@
     rows.push([]);
 
     rows.push([t('xS3')]);
-    if (report.inAcceptance.length === 0) {
-      rows.push([t('xOkAcc')]);
-    } else {
-      rows.push(t('xHdrS3'));
-      report.inAcceptance.forEach((r, idx) => {
-        rows.push([idx + 1, r.code, r.orderId || t('noName'), `+${t('pcs', r.count)}`, `${t('cellPrefix')}${r.foundCell}`, r.statusText || t('statusAcceptanceShort'), '', '', t('xActS3')]);
-      });
-    }
-    rows.push([]);
-
-    rows.push([t('xS4')]);
-    if (report.canceledReturns.length === 0) {
-      rows.push([t('xOkRet')]);
-    } else {
+    if (report.canceledReturns.length === 0) rows.push([t('xOkRet')]);
+    else {
       rows.push(t('xHdrS3'));
       report.canceledReturns.forEach((r, idx) => {
         rows.push([idx + 1, r.code, r.orderId || t('noName'), `+${t('pcs', r.count)}`, `${t('cellPrefix')}${r.foundCell}`, r.statusText || t('xStatusRetShort'), '', '', t('xActS4')]);
@@ -2096,31 +2485,178 @@
     }
     rows.push([]);
 
-    rows.push([t('xS5')]);
-    if (report.pureSurplus.length === 0) {
-      rows.push([t('xOkSur')]);
-    } else {
-      rows.push(t('xHdrS5'));
+    rows.push([t('xS4')]);
+    if (report.pureSurplus.length === 0) rows.push([t('xOkSur')]);
+    else {
+      rows.push(t('xHdrS4'));
       report.pureSurplus.forEach((r, idx) => {
-        rows.push([idx + 1, r.code, `+${t('pcs', r.qty)}`, `${t('cellPrefix')}${r.foundCell}`, t('xForeignStatus'), '', '', '', t('xActS5')]);
+        rows.push([idx + 1, r.code, r.title || t('noName'), `+${t('pcs', r.qty)}`, `${t('cellPrefix')}${r.foundCell}`, t('xForeignStatus'), '', '', t('xActS5')]);
       });
     }
     rows.push([]);
 
-    rows.push([t('xS6')]);
-    if (partners.length === 0) {
-      rows.push([t('xOkPartner')]);
-    } else {
-      rows.push(t('xHdrS6'));
-      partners.forEach((p, idx) => {
-        rows.push([idx + 1, pidText(p), p.orderId, statusText(p.status), p.planQty, p.factQty, plainFound(p.found), fullName(p.customer), partnerAction(p.status)]);
+    rows.push([t('xS5')]);
+    if (partners.length === 0) rows.push([t('xOkPartner')]);
+    else {
+      rows.push(t('xHdrS5'));
+      partners.forEach(p => {
+        rows.push([partners.indexOf(p) + 1, pidText(p), p.orderId, statusText(p.status), p.planQty, p.factQty, plainFound(p.found), fullName(p.customer), partnerAction(p.status)]);
       });
     }
 
-    const colWidths = [6, 38, 14, 24, 16, 18, 24, 28, 44];
-    const blob = createRealXlsxBlob([{ name: t('sheetName'), rows, cols: colWidths }]);
+    // Rasm katakchalari: PNG bo'lsa rasm, bo'lmasa havola (HYPERLINK)
+    const media = [];
+    const mediaNoByUrl = new Map();
+    const makeImgCell = (url, rowIdx, col, anchors, heights) => {
+      if (!url) return '';
+      const png = imgs ? imgs.get(url) : null;
+      if (png) {
+        let k = mediaNoByUrl.get(url);
+        if (!k) {
+          k = media.length + 1;
+          media.push({ name: `image${k}.png`, bytes: png.bytes });
+          mediaNoByUrl.set(url, k);
+        }
+        anchors.push({ row: rowIdx, col, mediaNo: k, w: png.w, h: png.h });
+        heights[rowIdx] = 66;
+        return '';
+      }
+      if (url.length <= 240) {
+        const label = t('xImgLink');
+        return { f: `HYPERLINK("${url.replace(/"/g, '""')}","${label.replace(/"/g, '""')}")`, v: label };
+      }
+      return '';
+    };
+
+    // BO'LIM 6 (1-varaq): buyurtmasiz qabul va WMS, rasm bilan
+    const s1Imgs = [];
+    const s1Heights = {};
+    if (acc.length || wms.length) {
+      rows.push([]);
+      rows.push([t('xS6')]);
+      rows.push([...t('xHdrUnl'), t('thPhoto')]);
+      let n6 = 0;
+      acc.forEach(r => {
+        n6++;
+        rows.push([
+          n6, r.title || t('noName'), r.code, `+${t('pcs', r.count)}`, `${t('cellPrefix')}${r.foundCell}`,
+          r.statusText || t('statusAcceptanceShort'), '', '', t('xActS3'),
+          makeImgCell(r.imageUrl, rows.length, 9, s1Imgs, s1Heights)
+        ]);
+      });
+      wms.forEach(r => {
+        n6++;
+        rows.push([
+          n6, r.title || t('noName'), r.code, `+${t('pcs', r.count)}`, `${t('cellPrefix')}${r.foundCell}`,
+          r.refs.map(x => `#${x.orderId}`).join(', '), r.refs.map(x => x.cellId).join(', '), '',
+          r.inList ? t('xActWmsFull') : t('xActWms'),
+          makeImgCell(r.imageUrl, rows.length, 9, s1Imgs, s1Heights)
+        ]);
+      });
+    }
+
+    const rows2 = [];
+    rows2.push([t('xTitle2')]);
+    rows2.push([t('xPvz'), `${pvzName} (ID: ${dpKey})`, '', t('xDate'), `${dateStr} ${timeStr}`]);
+    rows2.push([]);
+    rows2.push([t('xB1')]);
+    const s2Imgs = [];
+    const s2Heights = {};
+    if (acc.length === 0) rows2.push([t('xOkAcc')]);
+    else {
+      const ha = t('xHdrAcc');
+      rows2.push([ha[0], t('thPhoto'), ha[1], ha[2], ha[3], ha[4], ha[5], '', ha[8]]);
+      acc.forEach((r, idx) => {
+        rows2.push([
+          idx + 1, makeImgCell(r.imageUrl, rows2.length, 1, s2Imgs, s2Heights), r.code, r.title || t('noName'),
+          `+${t('pcs', r.count)}`, `${t('cellPrefix')}${r.foundCell}`, r.statusText || t('statusAcceptanceShort'), '', t('xActS3')
+        ]);
+      });
+    }
+    rows2.push([]);
+    rows2.push([t('xB2')]);
+    if (wms.length === 0) rows2.push([t('xOkWms')]);
+    else {
+      const hw = t('xHdrWms');
+      rows2.push([hw[0], t('thPhoto'), hw[1], hw[2], hw[3], hw[4], hw[5], hw[6], hw[8]]);
+      wms.forEach((r, idx) => {
+        rows2.push([
+          idx + 1, makeImgCell(r.imageUrl, rows2.length, 1, s2Imgs, s2Heights), r.code, r.title || t('noName'),
+          `+${t('pcs', r.count)}`, `${t('cellPrefix')}${r.foundCell}`,
+          r.refs.map(x => `#${x.orderId}`).join(', '), r.refs.map(x => x.cellId).join(', '),
+          r.inList ? t('xActWmsFull') : t('xActWms')
+        ]);
+      });
+    }
+
+    const blob = createRealXlsxBlob([
+      { name: t('sheetName'), rows, cols: [6, 38, 14, 24, 16, 18, 24, 28, 44, 18], images: s1Imgs, rowHeights: s1Heights },
+      { name: t('sheetName2'), rows: rows2, cols: [6, 18, 18, 40, 14, 22, 30, 16, 46], images: s2Imgs, rowHeights: s2Heights }
+    ], media);
     const filename = sanitizeFileName(`${t('sheetName')}_${pvzName}_${String(dateStr).replace(/\./g, '-')}.xlsx`);
     return { blob, filename };
+  }
+
+  // Rasm (CORS ruxsat bersa): 80px gacha kichraytirilgan PNG. Aks holda null.
+  const imgPngCache = new Map();
+  function imageToPng(url) {
+    if (imgPngCache.has(url)) return imgPngCache.get(url);
+    const job = (async () => {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        const res = await fetch(url, { signal: ctrl.signal, credentials: 'omit', referrerPolicy: 'no-referrer' });
+        clearTimeout(timer);
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        if (!blob.size) return null;
+        const bmp = await createImageBitmap(blob);
+        const scale = Math.min(80 / bmp.width, 80 / bmp.height, 1);
+        const dw = Math.max(1, Math.round(bmp.width * scale));
+        const dh = Math.max(1, Math.round(bmp.height * scale));
+        const cv = document.createElement('canvas');
+        cv.width = dw * 2;
+        cv.height = dh * 2;
+        cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+        const png = await new Promise((resolve, reject) => {
+          cv.toBlob(b => (b ? resolve(b) : reject(new Error('png'))), 'image/png');
+        });
+        return { bytes: new Uint8Array(await png.arrayBuffer()), w: dw, h: dh };
+      } catch (e) {
+        return null;
+      }
+    })();
+    imgPngCache.set(url, job);
+    return job;
+  }
+
+  // Hisobotdagi tovar rasmlarini oldindan yuklaydi (6 tadan parallel, 300 tagacha)
+  async function prepareReportImages(report) {
+    const urls = [];
+    const seen = new Set();
+    [report.inAcceptance, report.wmsUnlisted].forEach(list => (list || []).forEach(x => {
+      if (x.imageUrl && !seen.has(x.imageUrl) && urls.length < 300) {
+        seen.add(x.imageUrl);
+        urls.push(x.imageUrl);
+      }
+    }));
+    const out = new Map();
+    let i = 0;
+    const worker = async () => {
+      while (i < urls.length) {
+        const u = urls[i++];
+        out.set(u, await imageToPng(u));
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
+    return out;
+  }
+
+  // Excel (rasmlar bilan): saqlashda va tarixdan yuklashda ishlatiladi
+  async function buildCleanXlsxFileAsync(reportData, auditMeta) {
+    const report = reportData || state.lastReport || buildReport();
+    const imgs = await prepareReportImages(report);
+    return buildCleanXlsxFile(report, auditMeta, imgs);
   }
 
   function downloadBlob(blob, filename) {
@@ -2134,9 +2670,13 @@
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
-  // Tarixdagi (tugatilgan) ревизиялар uchun yuklash
-  function exportCleanXlsx(reportData, auditMeta) {
-    const f = buildCleanXlsxFile(reportData, auditMeta);
+  async function exportCleanXlsx(reportData, auditMeta) {
+    const f = await buildCleanXlsxFileAsync(reportData, auditMeta);
+    downloadBlob(f.blob, f.filename);
+  }
+
+  async function exportCurrentXlsx() {
+    const f = await buildCleanXlsxFileAsync(buildReport(), null);
     downloadBlob(f.blob, f.filename);
   }
 
@@ -2162,7 +2702,7 @@
     return false;
   }
 
-  // "Завершить целиком": saqlaydi, Excel ni yuklaydi va Telegram ga yuboradi
+  // "Завершить целиком": saqlaydi, Excel ni yuklaydi (sozlama bo'lsa) va Telegram ga yuboradi
   async function saveAuditPermanently() {
     refreshLocale(true);
     if (state.savedInSession) {
@@ -2182,12 +2722,7 @@
       pvzName: state.activePvzName,
       dpKey: state.dpKey,
       auditor: getAuditorName(),
-      timing: {
-        startedAt: tm.startedAt,
-        endedAt: tm.endedAt,
-        totalMs: tm.totalMs,
-        activeMs: tm.activeMs
-      },
+      timing: { startedAt: tm.startedAt, endedAt: tm.endedAt, totalMs: tm.totalMs, activeMs: tm.activeMs },
       stats: {
         totalOrders: state.totalOrdersCount,
         totalPlanUnits: state.totalPlanUnits,
@@ -2196,8 +2731,8 @@
         shortageUnits: report.totalShortageUnits,
         mismatchCount: report.mismatchedCells.length,
         mismatchUnits: report.totalMismatchUnits,
-        acceptanceCount: report.inAcceptance.length,
-        acceptanceUnits: report.totalAcceptanceUnits,
+        acceptanceCount: report.inAcceptance.length + report.wmsUnlisted.length,
+        acceptanceUnits: report.totalAcceptanceUnits + report.totalWmsUnits,
         returnCount: report.canceledReturns.length,
         returnUnits: report.totalReturnUnits,
         surplusCount: report.pureSurplus.length,
@@ -2210,19 +2745,15 @@
 
     const list = getHistoryList();
     list.unshift(auditEntry);
-    while (list.length > HISTORY_LIMIT) list.pop();
+    while (list.length > S.historyLimit) list.pop();
     const saved = writeHistory(list);
-
-    // Vaqt tugashi va Telegram faqat muvaffaqiyatli saqlangandan keyin
     if (saved) {
       state.savedInSession = true;
       finishTiming();
     }
-
     soundSuccess();
 
-    // Excel faqat "Завершить целиком" bosilgandan keyin tayyorlanadi va yuklanadi
-    const file = buildCleanXlsxFile(report, {
+    const file = await buildCleanXlsxFileAsync(report, {
       date: auditEntry.date,
       time: auditEntry.time,
       pvzName: auditEntry.pvzName,
@@ -2233,35 +2764,32 @@
       totalScanned: auditEntry.stats.totalScanned,
       timing: auditEntry.timing
     });
-    downloadBlob(file.blob, file.filename);
+    if (S.autoDownload || !saved) downloadBlob(file.blob, file.filename);
     renderHeadActions('report');
 
     if (!saved) {
       alert(t('saveFail'));
       return;
     }
-
-    // Excel fayl Telegram ga yuboriladi. Muvaffaqiyatli bo'lsa faqat saqlash xabari chiqadi
     const total = getTgChats().length;
     const sent = await sendTelegramReport(file.blob, file.filename, buildTelegramText(auditEntry));
-    if (sent === total) {
-      alert(t('savedOk', state.activePvzName));
-    } else {
-      alert(`${t('savedOk', state.activePvzName)}\n\n${t('tgSentFail', sent, total)}`);
-    }
+    if (sent === total) alert(t('savedOk', state.activePvzName));
+    else alert(`${t('savedOk', state.activePvzName)}\n\n${t('tgSentFail', sent, total)}`);
   }
+
+  const getTgToken = () => String(S.tgToken || '').trim();
+  const getTgChats = () => TG_CHAT_IDS.slice();
 
   // ---------------------------------------------------------------- CSS
   const CSS = `
 #uzum-inv-btn{position:fixed;top:12px;left:0;z-index:999999;display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;margin:0;border:0;border-radius:12px;cursor:pointer;color:#fff;font:700 13px/1 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap;background:linear-gradient(135deg,#a78bfa 0%,#7c3aed 100%);box-shadow:0 8px 20px rgba(124,58,237,.35),inset 0 1px 0 rgba(255,255,255,.2);transition:transform .15s ease,box-shadow .2s ease,filter .2s ease;outline:none}
-#uzum-inv-btn:hover{transform:translateY(-1px);filter:brightness(1.06);box-shadow:0 12px 26px rgba(124,58,237,.45),inset 0 1px 0 rgba(255,255,255,.2)}
+#uzum-inv-btn:hover{transform:translateY(-1px);filter:brightness(1.06)}
 #uzum-inv-btn:active{transform:translateY(0)}
 #uzum-inv-btn:focus-visible{box-shadow:0 0 0 3px rgba(167,139,250,.5)}
-
-#uzum-inv-modal{--bg:#f5f3fc;--side:#ffffff;--surface:#ffffff;--surface-2:#f2eefb;--surface-3:#e9e2f8;--line:#e6dff4;--line-2:#d5c9ea;--text:#1d1538;--muted:#6e6792;--primary:#7c3aed;--primary-2:#a855f7;--primary-ink:#ffffff;--ok:#059669;--bad:#e11d48;--warn:#d97706;--acc:#0284c7;--ret:#ea580c;--info:#4f46e5;--par:#c026d3;--mut:#64748b;--shadow:0 30px 80px rgba(46,16,101,.22);display:none;position:fixed;inset:0;z-index:1000000;align-items:center;justify-content:center;padding:20px;background:rgba(30,20,60,.45);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:14px;line-height:1.45;color:var(--text)}
+#uzum-inv-modal{--bg:#f4f1fb;--side:#fff;--surface:#fff;--surface-2:#f4f0fc;--surface-3:#e8e0f7;--line:#e7e0f5;--line-2:#d3c6ea;--text:#1b1433;--muted:#6f6894;--primary:#7c3aed;--primary-2:#a855f7;--primary-ink:#fff;--ok:#059669;--bad:#e11d48;--warn:#d97706;--acc:#0284c7;--ret:#ea580c;--info:#4f46e5;--par:#c026d3;--mut:#64748b;--shadow:0 30px 80px rgba(46,16,101,.22);display:none;position:fixed;inset:0;z-index:1000000;align-items:center;justify-content:center;padding:20px;background:rgba(30,20,60,.45);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:14px;line-height:1.45;color:var(--text)}
 @media (prefers-color-scheme:dark){#uzum-inv-modal{--bg:#0f0b1d;--side:#171130;--surface:#1c1538;--surface-2:#241b47;--surface-3:#2f2459;--line:#33295a;--line-2:#463a74;--text:#f3efff;--muted:#a79cd0;--primary:#a78bfa;--primary-2:#c084fc;--primary-ink:#1b1038;--ok:#34d399;--bad:#fb7185;--warn:#fbbf24;--acc:#38bdf8;--ret:#fb923c;--info:#818cf8;--par:#e879f9;--mut:#94a3b8;--shadow:0 30px 80px rgba(0,0,0,.6)}}
 #uzum-inv-modal *{box-sizing:border-box}
-#uzum-inv-modal button,#uzum-inv-modal input{font:inherit}
+#uzum-inv-modal button,#uzum-inv-modal input,#uzum-inv-modal select{font:inherit}
 #uzum-inv-modal .s-ok{--c:var(--ok);--cs:color-mix(in srgb,var(--ok) 14%,transparent)}
 #uzum-inv-modal .s-bad{--c:var(--bad);--cs:color-mix(in srgb,var(--bad) 14%,transparent)}
 #uzum-inv-modal .s-warn{--c:var(--warn);--cs:color-mix(in srgb,var(--warn) 14%,transparent)}
@@ -2271,31 +2799,30 @@
 #uzum-inv-modal .s-par{--c:var(--par);--cs:color-mix(in srgb,var(--par) 14%,transparent)}
 #uzum-inv-modal .s-mut{--c:var(--mut);--cs:color-mix(in srgb,var(--mut) 14%,transparent)}
 #uzum-inv-modal .s-search{--c:var(--primary);--cs:color-mix(in srgb,var(--primary) 14%,transparent)}
-#uzum-inv-modal .uz-c{color:var(--c)}
-
-#uzum-inv-modal .uz-app{width:min(1120px,100%);height:min(92vh,900px);display:grid;grid-template-columns:232px minmax(0,1fr);background:var(--bg);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:var(--shadow)}
-#uzum-inv-modal .uz-side{display:flex;flex-direction:column;gap:18px;padding:20px 16px;background:var(--side);border-right:1px solid var(--line);min-height:0;overflow:auto}
+#uzum-inv-modal.uz-large{font-size:16px}
+#uzum-inv-modal .uz-app{width:min(1140px,100%);height:min(92vh,920px);display:grid;grid-template-columns:236px minmax(0,1fr);background:var(--bg);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:var(--shadow)}
+#uzum-inv-modal .uz-side{display:flex;flex-direction:column;gap:16px;padding:20px 16px;background:var(--side);border-right:1px solid var(--line);min-height:0;overflow:auto}
 #uzum-inv-modal .uz-brand{display:flex;align-items:center;gap:12px;padding:4px 6px}
 #uzum-inv-modal .uz-logo{width:42px;height:42px;flex-shrink:0;border-radius:14px;display:grid;place-items:center;font-weight:900;font-size:19px;color:#fff;background:linear-gradient(135deg,var(--primary-2),var(--primary));box-shadow:0 10px 24px color-mix(in srgb,var(--primary) 35%,transparent)}
-#uzum-inv-modal .uz-brand-t{font-weight:800;font-size:15px;letter-spacing:-.2px}
+#uzum-inv-modal .uz-brand-t{font-weight:800;font-size:15px}
 #uzum-inv-modal .uz-brand-s{font-size:11.5px;color:var(--muted);margin-top:2px}
 #uzum-inv-modal .uz-nav{display:flex;flex-direction:column;gap:6px}
 #uzum-inv-modal .uz-navbtn{display:flex;align-items:center;gap:10px;width:100%;padding:11px 12px;border:0;border-radius:12px;background:transparent;color:var(--muted);font-weight:700;font-size:13.5px;text-align:left;cursor:pointer;transition:background .15s,color .15s}
 #uzum-inv-modal .uz-navbtn:hover{background:var(--surface-2);color:var(--text)}
 #uzum-inv-modal .uz-navbtn.active{background:var(--primary);color:var(--primary-ink);box-shadow:0 8px 20px color-mix(in srgb,var(--primary) 30%,transparent)}
 #uzum-inv-modal .uz-navic{width:18px;text-align:center;font-size:15px}
+#uzum-inv-modal .uz-badge{margin-left:auto;min-width:22px;height:20px;padding:0 6px;border-radius:999px;display:grid;place-items:center;font-size:11px;font-weight:900;color:#fff;background:var(--acc)}
 #uzum-inv-modal .uz-navbottom{margin-top:auto;display:flex;flex-direction:column;gap:6px;padding-top:12px;border-top:1px solid var(--line)}
-#uzum-inv-modal .uz-pvzcard{margin-top:6px;padding:12px 14px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line)}
-#uzum-inv-modal .uz-pvzcard .uz-lbl{display:block;margin-bottom:4px}
-#uzum-inv-modal .uz-pvzcard b{display:block;font-size:14px;font-weight:800}
-
+#uzum-inv-modal .uz-pvzcard{padding:12px 14px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);display:flex;flex-direction:column;gap:3px}
+#uzum-inv-modal .uz-pvzcard b{font-size:15px;font-weight:800;word-break:break-all}
+#uzum-inv-modal .uz-pvzcard small{color:var(--muted);font-family:ui-monospace,Consolas,monospace;word-break:break-all}
 #uzum-inv-modal .uz-main{display:flex;flex-direction:column;min-width:0;min-height:0}
 #uzum-inv-modal .uz-head{display:flex;align-items:flex-start;flex-wrap:wrap;gap:12px 14px;padding:22px 26px 12px;flex-shrink:0}
 #uzum-inv-modal .uz-head-l{flex:1;min-width:0}
 #uzum-inv-modal .uz-h1{margin:0;font-size:21px;font-weight:800;letter-spacing:-.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #uzum-inv-modal .uz-sub{margin:4px 0 0;font-size:13px;color:var(--muted)}
 #uzum-inv-modal .uz-head-a{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-#uzum-inv-modal .uz-x{width:36px;height:36px;flex-shrink:0;display:grid;place-items:center;border-radius:11px;border:1px solid var(--line);background:var(--surface);color:var(--muted);cursor:pointer;font-size:13px;transition:all .15s ease}
+#uzum-inv-modal .uz-x{width:36px;height:36px;flex-shrink:0;display:grid;place-items:center;border-radius:11px;border:1px solid var(--line);background:var(--surface);color:var(--muted);cursor:pointer}
 #uzum-inv-modal .uz-x:hover{color:var(--text);border-color:var(--line-2)}
 #uzum-inv-modal .uz-steps{display:flex;gap:8px;flex-wrap:wrap;padding:0 26px 14px;flex-shrink:0}
 #uzum-inv-modal .uz-step{display:flex;align-items:center;gap:8px;padding:5px 12px 5px 5px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font-size:12.5px;font-weight:700;color:var(--muted)}
@@ -2304,8 +2831,7 @@
 #uzum-inv-modal .uz-step.done .uz-dot{background:var(--ok);color:#fff}
 #uzum-inv-modal .uz-step.on{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 45%,transparent)}
 #uzum-inv-modal .uz-step.on .uz-dot{background:var(--primary);color:var(--primary-ink)}
-#uzum-inv-modal .uz-body{flex:1;min-height:0;overflow-y:auto;padding:4px 26px 26px;-webkit-overflow-scrolling:touch}
-
+#uzum-inv-modal .uz-body{flex:1;min-height:0;overflow-y:auto;padding:4px 26px 26px}
 #uzum-inv-modal .uz-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:40px;padding:0 16px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface);color:var(--text);font-weight:700;font-size:13px;cursor:pointer;white-space:nowrap;transition:transform .12s,filter .15s,border-color .15s,color .15s}
 #uzum-inv-modal .uz-btn:hover{border-color:var(--primary);color:var(--primary)}
 #uzum-inv-modal .uz-btn:active{transform:translateY(1px)}
@@ -2314,32 +2840,29 @@
 #uzum-inv-modal .uz-btn.pri{background:linear-gradient(135deg,var(--primary-2),var(--primary));color:#fff;border-color:transparent;box-shadow:0 10px 22px color-mix(in srgb,var(--primary) 30%,transparent)}
 #uzum-inv-modal .uz-btn.pri:hover{color:#fff;filter:brightness(1.07)}
 #uzum-inv-modal .uz-btn.ok{background:linear-gradient(135deg,#34d399,var(--ok));color:#fff;border-color:transparent}
-#uzum-inv-modal .uz-btn.ok:hover{color:#fff;filter:brightness(1.05)}
+#uzum-inv-modal .uz-btn.ok:hover{color:#fff}
 #uzum-inv-modal .uz-btn.ghost{background:transparent}
 #uzum-inv-modal .uz-btn.danger{background:color-mix(in srgb,var(--bad) 10%,transparent);color:var(--bad);border-color:transparent}
 #uzum-inv-modal .uz-btn.danger:hover{color:var(--bad);filter:brightness(1.05)}
 #uzum-inv-modal .uz-btn.big{width:100%;min-height:52px;font-size:15px;border-radius:14px}
-
 #uzum-inv-modal .uz-card{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:18px 20px;min-width:0}
 #uzum-inv-modal .uz-lbl{font-size:11px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:var(--muted)}
 #uzum-inv-modal .uz-muted{color:var(--muted);font-size:12.5px}
-#uzum-inv-modal .uz-empty{padding:26px;text-align:center;color:var(--muted);background:var(--surface);border:1px dashed var(--line-2);border-radius:16px}
-
-#uzum-inv-modal .uz-setup{max-width:580px;margin:6px auto 0;text-align:center}
-#uzum-inv-modal .uz-hero{width:68px;height:68px;margin:6px auto 16px;border-radius:22px;display:grid;place-items:center;font-size:30px;background:linear-gradient(135deg,color-mix(in srgb,var(--primary-2) 25%,transparent),color-mix(in srgb,var(--primary) 18%,transparent))}
-#uzum-inv-modal .uz-form{display:grid;grid-template-columns:1fr 1fr;gap:14px;text-align:left}
-#uzum-inv-modal .uz-field{display:flex;flex-direction:column;gap:8px;min-width:0}
-#uzum-inv-modal .uz-in{width:100%;min-height:46px;padding:0 14px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface-2);color:var(--text);font-size:15px;font-weight:700;outline:none;transition:border-color .15s,box-shadow .15s}
-#uzum-inv-modal .uz-in:focus{border-color:var(--primary);box-shadow:0 0 0 4px color-mix(in srgb,var(--primary) 18%,transparent)}
-#uzum-inv-modal .uz-issue{margin-top:16px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-radius:14px;background:var(--surface-2);border:1px dashed var(--line-2)}
-#uzum-inv-modal .uz-issue b{font-size:20px;font-weight:900;color:var(--primary)}
 #uzum-inv-modal .uz-note{margin-top:8px;font-size:12px;color:var(--muted)}
-#uzum-inv-modal .uz-dpst{margin-top:14px;padding:10px 14px;border-radius:12px;font-weight:700;font-size:13px;text-align:left;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 30%,transparent);border-left:4px solid var(--c,var(--muted))}
-#uzum-inv-modal .uz-prog{min-height:20px;margin-top:12px;text-align:center;font-size:13px;font-weight:700;color:var(--primary)}
-
+#uzum-inv-modal .uz-empty{padding:26px;text-align:center;color:var(--muted);background:var(--surface);border:1px dashed var(--line-2);border-radius:16px}
+#uzum-inv-modal .uz-setup{max-width:640px;margin:6px auto 0}
+#uzum-inv-modal .uz-hero{width:68px;height:68px;margin:4px auto 14px;border-radius:22px;display:grid;place-items:center;font-size:30px;background:linear-gradient(135deg,color-mix(in srgb,var(--primary-2) 25%,transparent),color-mix(in srgb,var(--primary) 18%,transparent))}
+#uzum-inv-modal .uz-infos{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:6px 0 4px}
+#uzum-inv-modal .uz-info{display:flex;flex-direction:column;gap:6px;padding:14px 16px;border-radius:14px;background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 30%,transparent);min-width:0}
+#uzum-inv-modal .uz-info b{font-size:15px;font-weight:800;color:var(--c,var(--text));word-break:break-all;font-family:ui-monospace,Consolas,monospace}
+#uzum-inv-modal .uz-dpst{margin-top:12px;padding:11px 14px;border-radius:12px;font-weight:700;font-size:13px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 30%,transparent);border-left:4px solid var(--c,var(--muted))}
+#uzum-inv-modal .uz-admin{margin-top:12px;padding:12px 14px;border-radius:12px;color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent);border-left:4px solid var(--bad);font-size:13px;display:flex;flex-direction:column;gap:4px}
+#uzum-inv-modal .uz-admin small{color:var(--muted);white-space:pre-line}
+#uzum-inv-modal .uz-setup-acts{display:grid;grid-template-columns:1fr 2fr;gap:10px;margin-top:16px}
+#uzum-inv-modal .uz-prog{min-height:20px;margin-top:10px;text-align:center;font-size:13px;font-weight:700;color:var(--primary)}
 #uzum-inv-modal .uz-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) 112px;gap:12px;margin-bottom:12px}
 #uzum-inv-modal .uz-stat{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:14px 16px;min-width:0}
-#uzum-inv-modal .uz-stat b{display:block;margin-top:6px;font-size:24px;font-weight:900;letter-spacing:-.5px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#uzum-inv-modal .uz-stat b{display:block;margin-top:6px;font-size:24px;font-weight:900;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #uzum-inv-modal .uz-stat.hl b{color:var(--primary)}
 #uzum-inv-modal .uz-stat-ring{display:flex;align-items:center;justify-content:center;padding:10px}
 #uzum-inv-modal .uz-ring{position:relative;width:76px;height:76px}
@@ -2347,52 +2870,56 @@
 #uzum-inv-modal .uz-ring circle{fill:none;stroke-width:7}
 #uzum-inv-modal .uz-ring .bg{stroke:var(--surface-3)}
 #uzum-inv-modal .uz-ring .fg{stroke:var(--primary);stroke-linecap:round;transition:stroke-dashoffset .4s ease}
-#uzum-inv-modal .uz-ring-t{position:absolute;inset:0;display:grid;place-items:center;font-weight:900;font-size:15px;font-variant-numeric:tabular-nums}
+#uzum-inv-modal .uz-ring-t{position:absolute;inset:0;display:grid;place-items:center;font-weight:900;font-size:15px}
 #uzum-inv-modal .uz-meter{height:8px;border-radius:999px;background:var(--surface-3);overflow:hidden}
 #uzum-inv-modal .uz-meter>div{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--primary-2),var(--primary));transition:width .35s ease}
 #uzum-inv-modal .uz-barrow{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:8px 2px 16px}
-#uzum-inv-modal .uz-barlbl{font-size:12px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}
+#uzum-inv-modal .uz-barlbl{font-size:12px;font-weight:700;color:var(--muted)}
 #uzum-inv-modal .uz-timer{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;font-weight:700;color:var(--muted)}
 #uzum-inv-modal .uz-timer b{font-size:18px;font-weight:900;color:var(--primary);font-variant-numeric:tabular-nums}
-
 #uzum-inv-modal .uz-work{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:12px;margin-bottom:14px}
 #uzum-inv-modal .uz-cellcard{display:flex;flex-direction:column;justify-content:center;min-height:150px;border-radius:18px;padding:18px 20px;color:#fff;background:linear-gradient(150deg,#8b5cf6 0%,#5b21b6 100%);box-shadow:0 14px 30px rgba(91,33,182,.3);min-width:0}
 #uzum-inv-modal .uz-cellcard .uz-lbl{color:rgba(255,255,255,.78)}
-#uzum-inv-modal .uz-cell{margin-top:8px;font-size:clamp(28px,4vw,42px);font-weight:900;letter-spacing:-.5px;line-height:1.05;word-break:break-all}
-#uzum-inv-modal .uz-cell.empty{font-size:15px;font-weight:700;letter-spacing:0;opacity:.85}
+#uzum-inv-modal .uz-cell{margin-top:8px;font-size:clamp(28px,4vw,42px);font-weight:900;line-height:1.05;word-break:break-all}
+#uzum-inv-modal .uz-cell.empty{font-size:15px;font-weight:700;opacity:.85}
 #uzum-inv-modal .uz-lastcard{display:flex;flex-direction:column;gap:10px;justify-content:center}
 #uzum-inv-modal .uz-code{font:700 15px/1.3 ui-monospace,Consolas,monospace;word-break:break-all}
 #uzum-inv-modal .uz-hint{padding:11px 14px;border-radius:12px;font-weight:700;font-size:13px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 30%,transparent);border-left:4px solid var(--c,var(--muted))}
-
+#uzum-inv-modal .uz-prod{display:flex;gap:12px;align-items:center;padding:10px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);min-width:0}
+#uzum-inv-modal .uz-prod-lg{padding:14px}
+#uzum-inv-modal .uz-pimg{width:64px;height:64px;flex-shrink:0;object-fit:cover;border-radius:12px;background:var(--surface-3)}
+#uzum-inv-modal .uz-prod-lg .uz-pimg{width:96px;height:96px}
+#uzum-inv-modal .uz-pinfo{display:flex;flex-direction:column;gap:3px;min-width:0}
+#uzum-inv-modal .uz-pinfo b{font-size:13.5px;font-weight:800;word-break:break-word}
+#uzum-inv-modal .uz-pinfo small{color:var(--muted);font-size:12px;word-break:break-word}
 #uzum-inv-modal .uz-scanrow{display:flex;gap:10px;margin-bottom:16px}
 #uzum-inv-modal .uz-scan{flex:1;min-width:0;min-height:52px;padding:0 18px;border-radius:14px;border:2px solid var(--primary);background:var(--surface);color:var(--text);font-size:15px;font-weight:600;outline:none;box-shadow:0 0 0 4px color-mix(in srgb,var(--primary) 12%,transparent)}
-#uzum-inv-modal .uz-scan:focus{box-shadow:0 0 0 5px color-mix(in srgb,var(--primary) 25%,transparent)}
-#uzum-inv-modal .uz-listh{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 2px 10px;flex-wrap:wrap}
+#uzum-inv-modal .uz-listh{display:flex;align-items:center;justify-content:space-between;margin:0 2px 10px}
 #uzum-inv-modal .uz-listh span{font-weight:800;font-size:14px}
 #uzum-inv-modal .uz-list{max-height:300px;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:16px}
-#uzum-inv-modal .uz-list .uz-empty{border:0;border-radius:0}
-
-#uzum-inv-modal .uz-tw{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#uzum-inv-modal .uz-search{margin-bottom:14px}
+#uzum-inv-modal .uz-search .uz-scanrow{margin:10px 0 0}
+#uzum-inv-modal .uz-search .uz-scanrow .uz-scan{min-height:46px;font-size:14px}
+#uzum-inv-modal .uz-tw{overflow-x:auto}
 #uzum-inv-modal .uz-tbl{width:100%;min-width:560px;border-collapse:separate;border-spacing:0;font-size:13px}
 #uzum-inv-modal .uz-tbl th{position:sticky;top:0;z-index:1;padding:11px 14px;text-align:left;background:var(--surface-2);color:var(--muted);font-size:10.5px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;white-space:nowrap}
 #uzum-inv-modal .uz-tbl td{padding:12px 14px;border-top:1px solid var(--line);vertical-align:middle}
 #uzum-inv-modal .uz-tbl tbody tr:hover td{background:var(--surface-2)}
 #uzum-inv-modal .uz-tbl .r{text-align:right;font-weight:800;white-space:nowrap}
 #uzum-inv-modal .uz-mono{font-family:ui-monospace,Consolas,monospace;font-weight:700}
-
-#uzum-inv-modal .uz-tag{display:inline-flex;align-items:center;padding:3px 9px;margin-left:6px;border-radius:999px;font-size:10.5px;font-weight:800;letter-spacing:.3px;white-space:nowrap;vertical-align:middle;color:var(--c,var(--muted));background:var(--cs,var(--surface-2))}
+#uzum-inv-modal .uz-tag{display:inline-flex;align-items:center;padding:3px 9px;margin-left:6px;border-radius:999px;font-size:10.5px;font-weight:800;white-space:nowrap;vertical-align:middle;color:var(--c,var(--muted));background:var(--cs,var(--surface-2))}
 #uzum-inv-modal .uz-st{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:800;white-space:nowrap;color:var(--c,var(--muted))}
 #uzum-inv-modal .uz-st::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-
-#uzum-inv-modal .uz-tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:16px}
+#uzum-inv-modal .uz-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px}
 #uzum-inv-modal .uz-tile{min-width:0;padding:14px;border-radius:16px;color:var(--c,var(--muted));background:var(--cs,var(--surface));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 28%,transparent)}
+#uzum-inv-modal .uz-tile.link{cursor:pointer}
 #uzum-inv-modal .uz-tile .n{font-size:26px;font-weight:900;line-height:1;font-variant-numeric:tabular-nums}
 #uzum-inv-modal .uz-tile .t{margin-top:7px;font-size:12px;font-weight:700;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #uzum-inv-modal .uz-tile .u{margin-top:4px;font-size:12px;font-weight:800;color:var(--c,var(--muted));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#uzum-inv-modal .uz-banner{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;margin-bottom:14px;border-radius:14px;cursor:pointer;font-weight:800;color:var(--c);background:var(--cs);border:1px solid color-mix(in srgb,var(--c) 35%,transparent)}
 #uzum-inv-modal .uz-meta{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
 #uzum-inv-modal .uz-chip{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font-size:12.5px;font-weight:700;color:var(--muted)}
 #uzum-inv-modal .uz-chip b{color:var(--text);font-weight:900;font-variant-numeric:tabular-nums}
-
 #uzum-inv-modal .uz-sec{background:var(--surface);border:1px solid var(--line);border-radius:18px;overflow:hidden;margin-bottom:14px}
 #uzum-inv-modal .uz-sec-h{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:13px 18px;border-bottom:1px solid var(--line);background:var(--cs,transparent)}
 #uzum-inv-modal .uz-sec-t{display:flex;align-items:center;gap:10px;font-weight:800;font-size:14px;color:var(--c,var(--text))}
@@ -2400,34 +2927,38 @@
 #uzum-inv-modal .uz-pill{font-size:12px;font-weight:700;color:var(--muted);background:var(--surface);border:1px solid var(--line);padding:4px 11px;border-radius:999px;white-space:nowrap}
 #uzum-inv-modal .uz-none{padding:18px;color:var(--muted);font-size:13px}
 #uzum-inv-modal .uz-none.ok{color:var(--ok);font-weight:700}
-
 #uzum-inv-modal .uz-hsearch{width:min(340px,100%);min-height:44px;padding:0 14px;margin-bottom:14px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface);color:var(--text);outline:none}
-#uzum-inv-modal .uz-hsearch:focus{border-color:var(--primary);box-shadow:0 0 0 4px color-mix(in srgb,var(--primary) 18%,transparent)}
-#uzum-inv-modal .uz-hcard{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;padding:16px 18px;margin-bottom:12px;background:var(--surface);border:1px solid var(--line);border-radius:18px;min-width:0}
-#uzum-inv-modal .uz-hcard:hover{border-color:var(--line-2)}
+#uzum-inv-modal .uz-hcard{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;padding:16px 18px;margin-bottom:12px;background:var(--surface);border:1px solid var(--line);border-radius:18px}
 #uzum-inv-modal .uz-hname{font-weight:800;font-size:15px;min-width:0}
 #uzum-inv-modal .uz-hname small{display:block;margin-top:3px;font-size:12px;color:var(--muted);font-weight:600}
 #uzum-inv-modal .uz-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 #uzum-inv-modal .uz-tc{font-size:11.5px;font-weight:800;padding:4px 10px;border-radius:8px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2))}
 #uzum-inv-modal .uz-acts{display:flex;gap:8px;flex-wrap:wrap}
-
-#uzum-inv-modal .uz-setcard{padding:6px 20px}
-#uzum-inv-modal .uz-in-wide{width:min(340px,60vw);min-height:40px;font-size:13.5px;font-weight:600}
-#uzum-inv-modal .uz-setctl .uz-dpst{margin-top:8px;padding:7px 10px;font-size:12px}
-#uzum-inv-modal .uz-setrow{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 0;border-bottom:1px solid var(--line)}
+#uzum-inv-modal .uz-grp{font-size:11px;font-weight:900;letter-spacing:.6px;text-transform:uppercase;color:var(--primary);margin:12px 0 4px}
+#uzum-inv-modal .uz-setcard{padding:6px 20px;margin-bottom:14px}
+#uzum-inv-modal .uz-setrow{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 0;border-bottom:1px solid var(--line)}
 #uzum-inv-modal .uz-setrow:last-child{border-bottom:0}
 #uzum-inv-modal .uz-setinfo{display:flex;flex-direction:column;gap:3px;min-width:0}
 #uzum-inv-modal .uz-setinfo b{font-size:14px;font-weight:800}
 #uzum-inv-modal .uz-setinfo .uz-muted{font-size:12.5px}
-#uzum-inv-modal .uz-setctl{flex-shrink:0}
-#uzum-inv-modal .uz-in-sm{width:auto;min-width:120px;min-height:40px;font-size:14px}
+#uzum-inv-modal .uz-setctl{flex-shrink:0;display:flex;align-items:center;gap:10px}
+#uzum-inv-modal .uz-in{min-height:40px;padding:0 12px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface-2);color:var(--text);font-size:14px;font-weight:700;outline:none}
+#uzum-inv-modal .uz-in:focus{border-color:var(--primary)}
+#uzum-inv-modal .uz-in-sm{width:auto;min-width:120px}
+#uzum-inv-modal .uz-in-wide{width:min(300px,55vw);font-size:13px}
 #uzum-inv-modal .uz-toggle{display:inline-flex;align-items:center;gap:10px;min-height:34px;padding:4px 12px 4px 4px;border-radius:999px;border:1px solid var(--line-2);background:var(--surface-2);color:var(--muted);font-weight:700;font-size:12.5px;cursor:pointer}
-#uzum-inv-modal .uz-toggle-k{width:26px;height:26px;border-radius:50%;background:var(--surface-3);transition:transform .2s ease,background .2s ease}
+#uzum-inv-modal .uz-toggle-k{width:26px;height:26px;border-radius:50%;background:var(--line-2);transition:background .2s ease}
 #uzum-inv-modal .uz-toggle.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}
-#uzum-inv-modal .uz-toggle.on .uz-toggle-k{background:var(--ok);transform:translateX(0)}
-#uzum-inv-modal .uz-toggle:not(.on) .uz-toggle-k{background:var(--line-2)}
-#uzum-inv-modal .uz-setfoot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:14px}
-
+#uzum-inv-modal .uz-toggle.on .uz-toggle-k{background:var(--ok)}
+#uzum-inv-modal .uz-range-w{display:flex;align-items:center;gap:10px}
+#uzum-inv-modal .uz-range{width:160px;accent-color:var(--primary)}
+#uzum-inv-modal .uz-setfoot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:6px}
+#uzum-inv-modal.uz-compact .uz-card{padding:12px 14px}
+#uzum-inv-modal.uz-compact .uz-tbl td{padding:8px 10px}
+#uzum-inv-modal.uz-compact .uz-tbl th{padding:8px 10px}
+#uzum-inv-modal.uz-compact .uz-sec-h{padding:9px 14px}
+#uzum-inv-modal.uz-compact .uz-body{padding:4px 18px 18px}
+#uzum-inv-modal.uz-compact .uz-setrow{padding:9px 0}
 @media (max-width:980px){
   #uzum-inv-modal .uz-app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
   #uzum-inv-modal .uz-side{flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 16px;border-right:0;border-bottom:1px solid var(--line);overflow:visible}
@@ -2435,48 +2966,33 @@
   #uzum-inv-modal .uz-nav{flex-direction:row;flex:1;min-width:0}
   #uzum-inv-modal .uz-navbtn{width:auto;padding:9px 12px}
   #uzum-inv-modal .uz-pvzcard{display:none}
-  #uzum-inv-modal .uz-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}
   #uzum-inv-modal .uz-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   #uzum-inv-modal .uz-stat-ring{grid-column:span 2}
 }
 @media (max-width:640px){
   #uzum-inv-modal{padding:0}
   #uzum-inv-modal .uz-app{width:100%;height:100%;border-radius:0;border:0}
-  #uzum-inv-modal .uz-side{padding:10px 12px}
-  #uzum-inv-modal .uz-brand-t{font-size:14px}
-  #uzum-inv-modal .uz-navbtn{padding:8px 10px;font-size:12.5px}
   #uzum-inv-modal .uz-head{padding:16px 16px 10px}
   #uzum-inv-modal .uz-h1{font-size:18px;white-space:normal}
   #uzum-inv-modal .uz-steps{padding:0 16px 10px}
   #uzum-inv-modal .uz-step .lbl{display:none}
   #uzum-inv-modal .uz-body{padding:4px 14px 20px}
-  #uzum-inv-modal .uz-form{grid-template-columns:1fr}
-  #uzum-inv-modal .uz-stats{gap:8px}
-  #uzum-inv-modal .uz-stat{padding:12px}
-  #uzum-inv-modal .uz-stat b{font-size:19px}
+  #uzum-inv-modal .uz-infos{grid-template-columns:1fr}
+  #uzum-inv-modal .uz-setup-acts{grid-template-columns:1fr}
   #uzum-inv-modal .uz-work{grid-template-columns:1fr}
-  #uzum-inv-modal .uz-scanrow{gap:8px}
-  #uzum-inv-modal .uz-scanrow .uz-btn{padding:0 12px}
-  #uzum-inv-modal .uz-tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-  #uzum-inv-modal .uz-tile{padding:12px}
-  #uzum-inv-modal .uz-tile .n{font-size:22px}
+  #uzum-inv-modal .uz-stats{gap:8px}
+  #uzum-inv-modal .uz-stat b{font-size:19px}
   #uzum-inv-modal .uz-tbl{min-width:0}
   #uzum-inv-modal .uz-tbl thead{display:none}
   #uzum-inv-modal .uz-tbl,#uzum-inv-modal .uz-tbl tbody,#uzum-inv-modal .uz-tbl tr,#uzum-inv-modal .uz-tbl td{display:block;width:100%}
   #uzum-inv-modal .uz-tbl tr{padding:10px 14px;border-top:1px solid var(--line)}
   #uzum-inv-modal .uz-tbl td{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:5px 0;border:0;text-align:right}
-  #uzum-inv-modal .uz-tbl td::before{content:attr(data-l);flex-shrink:0;font-size:11px;font-weight:800;letter-spacing:.4px;text-transform:uppercase;color:var(--muted);text-align:left}
+  #uzum-inv-modal .uz-tbl td::before{content:attr(data-l);flex-shrink:0;font-size:11px;font-weight:800;text-transform:uppercase;color:var(--muted);text-align:left}
   #uzum-inv-modal .uz-tbl td:empty{display:none}
-  #uzum-inv-modal .uz-tbl tbody tr:hover td{background:none}
-  #uzum-inv-modal .uz-head-a{width:100%;justify-content:flex-start}
   #uzum-inv-modal .uz-hcard{flex-direction:column;align-items:stretch}
   #uzum-inv-modal .uz-acts .uz-btn{flex:1}
-  #uzum-inv-modal .uz-hsearch{width:100%}
-}
-@media (max-width:420px){
-  #uzum-inv-modal .uz-stats{grid-template-columns:1fr 1fr}
-  #uzum-inv-modal .uz-stat-ring{grid-column:span 2}
-  #uzum-inv-modal .uz-tiles{grid-template-columns:1fr 1fr}
+  #uzum-inv-modal .uz-setrow{flex-direction:column;align-items:flex-start}
+  #uzum-inv-modal .uz-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 `;
 
@@ -2495,12 +3011,20 @@
     return `<div class="uz-tw"><table class="uz-tbl"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
 
-  function setDpStatus(kind, text) {
-    const el = $('u-dp-status');
+  function sectionHtml(cls, title, cnt, units, body) {
+    return `<section class="uz-sec ${cls}"><div class="uz-sec-h"><span class="uz-sec-t">${escHtml(title)}</span><span class="uz-pill">${escHtml(t('pos', cnt))} · ${escHtml(units)}</span></div>${body}</section>`;
+  }
+
+  function noneHtml(txt, ok) {
+    return `<div class="uz-none ${ok ? 'ok' : ''}">${escHtml(txt)}</div>`;
+  }
+
+  function setInfo(id, value, kind) {
+    const el = $(id);
     if (!el) return;
-    const cls = { idle: 's-mut', busy: 's-search', ok: 's-ok', bad: 's-bad' }[kind] || 's-mut';
-    el.className = 'uz-dpst ' + cls;
-    el.textContent = text;
+    const cls = { ok: 's-ok', bad: 's-bad', busy: 's-search', warn: 's-warn', mut: 's-mut' }[kind] || 's-mut';
+    el.className = 'uz-info ' + cls;
+    el.querySelector('b').textContent = value;
   }
 
   function isModalOpen() {
@@ -2528,109 +3052,97 @@
     if (m) m.style.display = 'none';
   }
 
-  function applyStaticTexts() {
-    const set = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
-    set('u-app-name', t('appName'));
-    set('u-tab-new-t', t('navNew'));
-    set('u-tab-history-t', t('navHist'));
-    set('u-tab-settings-t', t('navSet'));
-    set('u-side-lbl', t('pvz'));
-    set('u-step-1', t('stepParams'));
-    set('u-step-2', t('stepScan'));
-    set('u-step-3', t('stepReport'));
-    set('u-lbl-pvz', t('pvz'));
-    set('u-lbl-dpkey', t('dpKeyLabel'));
-    set('u-lbl-issue', t('issueLabel'));
-    set('u-ordersnote', t('ordersFromPage'));
-    set('u-load-btn', t('loadBtn'));
-    set('u-lbl-stat-orders', t('statOrders'));
-    set('u-lbl-stat-plan', t('statPlan'));
-    set('u-lbl-stat-scanned', t('statScanned'));
-    set('u-lbl-cell', t('cellActive'));
-    set('u-lbl-last', t('lastBarcode'));
-    set('u-undo-btn', t('undo'));
-    set('u-lbl-cell-items', t('cellItems'));
-    set('u-lbl-timer', t('timerLabel'));
-    const close = $('u-close');
-    if (close) { close.title = t('close'); close.setAttribute('aria-label', t('close')); }
-    const scanInp = $('u-barcode-input');
-    if (scanInp) scanInp.placeholder = t('scanPlaceholder');
-    const hs = $('u-hist-search');
-    if (hs) hs.placeholder = t('histSearch');
+  function productImgHtml(p) {
+    if (!S.showImages || !p || !p.imageUrl) return '';
+    return `<img class="uz-pimg" src="${escHtml(p.imageUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`;
   }
 
-  function updateSteps(name) {
-    const order = ['start', 'scan', 'report'];
-    const cur = order.indexOf(name);
-    const modal = $('uzum-inv-modal');
-    if (!modal) return;
-    modal.querySelectorAll('.uz-step').forEach(el => {
-      const idx = order.indexOf(el.dataset.step);
-      el.classList.toggle('done', cur > idx);
-      el.classList.toggle('on', cur === idx);
-    });
+  function productCardHtml(p, large) {
+    if (!p) return '';
+    const price = p.sellPrice ? `<span class="uz-tc s-mut">${escHtml(fmtMoney(p.sellPrice))}</span>` : '';
+    return `<div class="uz-prod ${large ? 'uz-prod-lg' : ''}">${productImgHtml(p)}<div class="uz-pinfo">
+      <b>${escHtml(p.title || p.fullName || t('noName'))}</b>
+      <small>SKU ${escHtml(p.id)}${p.productId ? ' · ID ' + escHtml(p.productId) : ''}</small>
+      ${p.description ? `<small>${escHtml(cut(p.description, 140))}</small>` : ''}
+      <div class="uz-chips"><span class="uz-tc s-ok">${escHtml(t('stockLbl'))}: ${escHtml(String(p.qtyAvailable ?? '—'))}</span>${price}</div>
+    </div></div>`;
   }
 
-  function renderHeadActions(name) {
-    const box = $('u-head-actions');
-    if (!box) return;
-    let html = '';
-    if (name === 'scan') {
-      html = `<button type="button" class="uz-btn ghost" id="u-restart-btn">${escHtml(t('restartBtn'))}</button>` +
-             `<button type="button" class="uz-btn pri" id="u-finish-btn">${escHtml(t('finish'))}</button>`;
-    } else if (name === 'report') {
-      html = `<button type="button" class="uz-btn ghost" id="u-back-btn">${escHtml(t('btnBack'))}</button>` +
-             `<button type="button" class="uz-btn ok" id="u-save-btn" ${state.savedInSession ? 'disabled' : ''}>${escHtml(state.savedInSession ? t('btnSaved') : t('btnSave'))}</button>`;
-    }
-    box.innerHTML = html;
-    const bind = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
-    bind('u-restart-btn', restartRevision);
-    bind('u-finish-btn', () => showScreen('report'));
-    bind('u-back-btn', () => showScreen('scan'));
-    bind('u-save-btn', saveAuditPermanently);
+  function deliveredRowsHtml(rows) {
+    if (!rows.length) return noneHtml(t('searchNoRows'), false);
+    return tbl([t('thWmsOrder'), t('thWmsCell'), t('thStatus'), t('thQty'), t('thInList')], rows.map(r => {
+      const inList = !!state.ordersMap[String(r.b2cOrderId)];
+      return [
+        `<span class="uz-mono">${escHtml(String(r.b2cOrderId))}</span>`,
+        `<span class="uz-mono">${escHtml(String(r.cellId ?? '—'))}</span>`,
+        escHtml(String(r.status || '—')),
+        `<span class="r">${escHtml(t('pcs', Number(r.itemAmount) || 1))}</span>`,
+        inList ? `<span class="uz-st s-ok">${escHtml(t('yes'))}</span>` : `<span class="uz-st s-warn">${escHtml(t('no'))}</span>`
+      ];
+    }));
   }
 
-  function updatePageHead(name) {
-    const pvz = state.activePvzName;
-    const map = {
-      start: [t('setupTitle'), t('setupHint')],
-      scan: [t('scanTitle', pvz), t('scanSub')],
-      report: [t('reportTitle', pvz), t('reportSub')],
-      history: [t('histTitle'), t('histSub')],
-      settings: [t('setTitle'), t('setSub')]
-    };
-    const pair = map[name] || map.start;
-    $('u-h1').textContent = pair[0];
-    $('u-sub').textContent = pair[1];
-    const steps = $('u-steps');
-    if (steps) steps.style.display = (name === 'history' || name === 'settings') ? 'none' : '';
-    updateSteps(name);
-    renderHeadActions(name);
+  function refsHtml(refs) {
+    if (!refs || !refs.length) return '—';
+    const shown = refs.slice(0, 3).map(x =>
+      `<span class="uz-mono">#${escHtml(x.orderId)}</span> <span class="uz-muted">${escHtml(t('cellWord'))} ${escHtml(x.cellId || '—')}</span>`
+    ).join('<br>');
+    return refs.length > 3 ? `${shown}<br><span class="uz-muted">+${refs.length - 3}</span>` : shown;
+  }
+
+  function countUnlisted() {
+    let n = 0;
+    Object.values(state.acceptanceScans).forEach(c => { n += Object.keys(c).length; });
+    Object.values(state.wmsScans).forEach(c => { n += Object.keys(c).length; });
+    return n;
+  }
+
+  function updateBadges() {
+    const b = $('u-badge-unl');
+    if (!b) return;
+    b.style.display = 'none';
   }
 
   function updateSidePvz() {
-    const el = $('u-side-pvz');
-    if (!el) return;
-    el.textContent = state.activePvzName || '—';
+    const a = $('u-side-pvz');
+    if (a) a.textContent = state.activePvzName || '—';
+    const b = $('u-side-dp');
+    if (b) b.textContent = state.dpKey || '—';
   }
 
-  function showScreen(name) {
-    if (name === 'report') renderReportScreen();
-    if (name === 'history') renderHistoryScreen();
-    if (name === 'settings') renderSettingsScreen();
-    state.screen = name;
-    if (name === 'scan' || name === 'report' || name === 'start') state.workScreen = name;
-    ['start', 'scan', 'report', 'history', 'settings'].forEach(n => {
-      const el = $(`u-${n}-screen`);
-      if (el) el.style.display = n === name ? '' : 'none';
-    });
-    const isWork = !['history', 'settings'].includes(name);
-    $('u-tab-new').classList.toggle('active', isWork);
-    $('u-tab-history').classList.toggle('active', name === 'history');
-    $('u-tab-settings').classList.toggle('active', name === 'settings');
-    updateSidePvz();
-    updatePageHead(name);
-    if (name === 'scan') focusScanInput();
+  // ---------------------------------------------------------------- setup (avtomatik)
+  function renderSetup() {
+    if (!$('u-start-screen')) return;
+    const ds = state.detectStatus;
+    setInfo('u-i-pvz', state.activePvzName || '—', state.activePvzName ? 'ok' : 'bad');
+    setInfo('u-i-dp', state.dpKey || '—', state.dpKey ? 'ok' : 'bad');
+    setInfo('u-i-orders', detectOrdersCount(), 'mut');
+    const tok = getTgToken();
+    if (!tok) setInfo('u-i-tg', t('tgMissing'), 'bad');
+    else if (!TG_TOKEN_RE.test(tok)) setInfo('u-i-tg', t('tgBad'), 'bad');
+    else setInfo('u-i-tg', t('tgOk'), 'ok');
+
+    const map = {
+      idle: ['s-mut', t('detectIdle')],
+      busy: ['s-search', t('detecting')],
+      ok: ['s-ok', t('detectOk')],
+      fail: ['s-bad', t('detectFail')]
+    };
+    const [cls, txt] = map[ds] || map.idle;
+    const st = $('u-detect-status');
+    st.className = 'uz-dpst ' + cls;
+    st.textContent = txt;
+
+    const adm = $('u-admin');
+    if (ds === 'fail') {
+      adm.style.display = '';
+      adm.innerHTML = `<b>${escHtml(t('adminContact'))}</b>${state.detectError ? `<small>${escHtml(state.detectError)}</small>` : ''}`;
+    } else {
+      adm.style.display = 'none';
+      adm.innerHTML = '';
+    }
+    $('u-load-btn').disabled = ds !== 'ok' || state.loading;
+    $('u-detect-btn').disabled = state.detecting;
   }
 
   // ---------------------------------------------------------------- scan screen
@@ -2642,6 +3154,7 @@
     const accItems = (cell && state.acceptanceScans[cell]) || {};
     const retItems = (cell && state.returnScans[cell]) || {};
     const forItems = (cell && state.foreignScans[cell]) || {};
+    const wmsItems = (cell && state.wmsScans[cell]) || {};
     const rows = [];
 
     Object.entries(orderItems).forEach(([oId, qty]) => {
@@ -2652,22 +3165,19 @@
       ]);
     });
     Object.entries(accItems).forEach(([code, d]) => {
-      rows.push([
-        `<span class="uz-mono">${escHtml(code)}</span><span class="uz-tag s-acc">${escHtml(t('badgeAcc'))}</span>`,
-        `<span class="r uz-c s-acc">+${escHtml(t('pcs', d.count))}</span>`
-      ]);
+      rows.push([`<span class="uz-mono">${escHtml(code)}</span><span class="uz-tag s-acc">${escHtml(t('badgeAcc'))}</span>`, `<span class="r uz-c s-acc">+${escHtml(t('pcs', d.count))}</span>`]);
     });
     Object.entries(retItems).forEach(([code, d]) => {
+      rows.push([`<span class="uz-mono">${escHtml(code)}</span><span class="uz-tag s-ret">${escHtml(t('badgeRet'))}</span>`, `<span class="r uz-c s-ret">+${escHtml(t('pcs', d.count))}</span>`]);
+    });
+    Object.entries(wmsItems).forEach(([code, d]) => {
       rows.push([
-        `<span class="uz-mono">${escHtml(code)}</span><span class="uz-tag s-ret">${escHtml(t('badgeRet'))}</span>`,
-        `<span class="r uz-c s-ret">+${escHtml(t('pcs', d.count))}</span>`
+        `<span class="uz-mono">${escHtml(code)}</span><span class="uz-tag s-info">${escHtml(t('badgeWms'))}</span>${d.product ? `<br><small class="uz-muted">${escHtml(cut(d.product.title, 50))}</small>` : ''}`,
+        `<span class="r uz-c s-info">+${escHtml(t('pcs', d.count))}</span>`
       ]);
     });
     Object.entries(forItems).forEach(([code, qty]) => {
-      rows.push([
-        `<span class="uz-mono">${escHtml(code)}</span><span class="uz-tag s-bad">${escHtml(t('badgeForeign'))}</span>`,
-        `<span class="r uz-c s-bad">+${escHtml(t('pcs', qty))}</span>`
-      ]);
+      rows.push([`<span class="uz-mono">${escHtml(code)}</span><span class="uz-tag s-bad">${escHtml(t('badgeForeign'))}</span>`, `<span class="r uz-c s-bad">+${escHtml(t('pcs', qty))}</span>`]);
     });
 
     if (!rows.length) {
@@ -2677,14 +3187,30 @@
     box.innerHTML = tbl([t('colOrderBarcode'), t('colQty')], rows);
   }
 
-  function updateScannerUI(lastBarcode, statusType = 'NORMAL', hintText = '') {
+  function renderProduct(p) {
+    const el = $('u-product');
+    if (el) el.innerHTML = p ? productCardHtml(p, false) : '';
+  }
+
+  function updateTimerUI() {
+    const a = $('u-timer');
+    if (!a) return;
+    const tm = timingSnapshot();
+    a.textContent = fmtDur(tm.activeMs);
+    const tot = $('u-timer-total');
+    if (tot) tot.textContent = `${t('timeTotal')}: ${fmtDur(tm.totalMs)}`;
+  }
+
+  // lastBarcode null bo'lsa (bekor qilish, xabar) tovar kartasi o'zgarmaydi
+  function updateScannerUI(lastBarcode, statusType, hintText, product) {
     const cellEl = $('u-active-cell');
     if (!cellEl) return;
-
     cellEl.textContent = state.activeCell || t('cellPlaceholder');
     cellEl.classList.toggle('empty', !state.activeCell);
-    if (lastBarcode != null) $('u-last-barcode').textContent = lastBarcode;
-
+    if (lastBarcode != null) {
+      $('u-last-barcode').textContent = lastBarcode;
+      renderProduct(product || null);
+    }
     $('u-sc-orders').textContent = state.totalOrdersCount;
     $('u-sc-plan').textContent = t('pcs', state.totalPlanUnits);
     $('u-sc-total').textContent = t('pcs', state.totalScannedUnits);
@@ -2698,99 +3224,108 @@
     $('u-bar-fill').style.width = pct + '%';
     $('u-bar-label').textContent = t('barLabel', found, state.totalPlanUnits);
 
-    const hintCls = { OK: 's-ok', INFO: 's-warn', ACCEPTANCE: 's-acc', RETURN: 's-ret', FOREIGN: 's-bad', SEARCH: 's-search', CELL: 's-search' };
+    const hintCls = { OK: 's-ok', INFO: 's-warn', ACCEPTANCE: 's-acc', RETURN: 's-ret', FOREIGN: 's-bad', SEARCH: 's-search', CELL: 's-search', WMS: 's-info' };
     const hint = $('u-scan-hint');
     hint.className = 'uz-hint ' + (hintCls[statusType] || '');
     hint.textContent = hintText || (state.activeCell ? t('hintScanItems') : t('hintNeedCell'));
 
     renderCellItems();
     updateTimerUI();
+    updateBadges();
   }
 
   // ---------------------------------------------------------------- report screen
   function renderReportScreen() {
     refreshLocale();
-    const report = buildReport();
-    const partnerAll = report.partnerOrders;
-    const partnerIssues = partnerAll.filter(p => p.status !== 'OK');
-    const issuesTotal = report.pureShortages.length + report.mismatchedCells.length + report.inAcceptance.length +
-      report.canceledReturns.length + report.pureSurplus.length + partnerIssues.length;
+    const r = buildReport();
+    const partnerIssues = r.partnerOrders.filter(p => p.status !== 'OK');
+    const unlCnt = r.inAcceptance.length + r.wmsUnlisted.length;
+    const unlUnits = r.totalAcceptanceUnits + r.totalWmsUnits;
+    const issues = r.pureShortages.length + r.mismatchedCells.length + unlCnt + r.canceledReturns.length + r.pureSurplus.length + partnerIssues.length;
 
     const tiles = [
-      ['s-bad', t('tileShort'), report.pureShortages.length, `-${t('pcs', report.totalShortageUnits)}`],
-      ['s-warn', t('tileMis'), report.mismatchedCells.length, t('pcs', report.totalMismatchUnits)],
-      ['s-acc', t('tileAcc'), report.inAcceptance.length, t('pcs', report.totalAcceptanceUnits)],
-      ['s-ret', t('tileRet'), report.canceledReturns.length, t('pcs', report.totalReturnUnits)],
-      ['s-mut', t('tileSur'), report.pureSurplus.length, `+${t('pcs', report.totalSurplusUnits)}`],
-      ['s-par', t('tilePartner'), partnerIssues.length, t('ofTotal', partnerAll.length)]
-    ].map(([c, label, n, u]) =>
-      `<div class="uz-tile ${c}"><div class="n">${n}</div><div class="t">${escHtml(label)}</div><div class="u">${escHtml(u)}</div></div>`
+      ['s-bad', t('tileShort'), r.pureShortages.length, `-${t('pcs', r.totalShortageUnits)}`, ''],
+      ['s-warn', t('tileMis'), r.mismatchedCells.length, t('pcs', r.totalMismatchUnits), ''],
+      ['s-acc', t('tileUnl'), unlCnt, t('pcs', unlUnits), ''],
+      ['s-ret', t('tileRet'), r.canceledReturns.length, t('pcs', r.totalReturnUnits), ''],
+      ['s-mut', t('tileSur'), r.pureSurplus.length, `+${t('pcs', r.totalSurplusUnits)}`, ''],
+      ['s-par', t('tilePartner'), partnerIssues.length, t('ofTotal', r.partnerOrders.length), '']
+    ].map(([c, label, n, u, go]) =>
+      `<div class="uz-tile ${c} ${go ? 'link' : ''}" ${go ? `data-go="${go}"` : ''}><div class="n">${n}</div><div class="t">${escHtml(label)}</div><div class="u">${escHtml(u)}</div></div>`
     ).join('');
 
-    const meta = `<div class="uz-meta">
+    let html = `<div class="uz-meta">
       <span class="uz-chip">${escHtml(t('metaOrders'))} <b>${state.totalOrdersCount}</b></span>
       <span class="uz-chip">${escHtml(t('metaPlan'))} <b>${escHtml(t('pcs', state.totalPlanUnits))}</b></span>
       <span class="uz-chip">${escHtml(t('metaScanned'))} <b>${escHtml(t('pcs', state.totalScannedUnits))}</b></span>
-      <span class="uz-chip">${escHtml(t('issuesPill', issuesTotal))}</span>
-      ${timeMetaHtml(state.totalScannedUnits)}
+      <span class="uz-chip">${escHtml(t('issuesPill', issues))}</span>
+      ${timeMetaHtml()}
     </div>`;
+    html += `<div class="uz-tiles">${tiles}</div>`;
 
-    const sec = (cls, title, cnt, units, body) => `
-      <section class="uz-sec ${cls}">
-        <div class="uz-sec-h"><span class="uz-sec-t">${escHtml(title)}</span><span class="uz-pill">${escHtml(t('pos', cnt))} · ${escHtml(units)}</span></div>
-        ${body}
-      </section>`;
-    const none = (txt, ok) => `<div class="uz-none ${ok ? 'ok' : ''}">${escHtml(txt)}</div>`;
-
-    let html = meta + `<div class="uz-tiles">${tiles}</div>`;
-
-    html += sec('s-bad', t('secShort'), report.pureShortages.length, `-${t('pcs', report.totalShortageUnits)}`,
-      report.pureShortages.length === 0 ? none(t('noShort'), true) :
-      tbl([t('thPid'), t('thMissing'), t('thShelf'), t('thClient')], report.pureShortages.map(r => [
-        pidHtml(r),
-        `<span class="r uz-c s-bad">-${escHtml(t('pcs', r.missingCount))}</span>`,
-        escHtml(cellLabel(r.expectedCell)),
-        `${safeCustomerName(r.customer)} <span class="uz-muted">${escHtml(r.customer?.phone || '')}</span>`
+    html += sectionHtml('s-bad', t('secShort'), r.pureShortages.length, `-${t('pcs', r.totalShortageUnits)}`,
+      r.pureShortages.length === 0 ? noneHtml(t('noShort'), true) :
+      tbl([t('thPid'), t('thMissing'), t('thShelf'), t('thClient')], r.pureShortages.map(x => [
+        pidHtml(x),
+        `<span class="r uz-c s-bad">-${escHtml(t('pcs', x.missingCount))}</span>`,
+        escHtml(cellLabel(x.expectedCell)),
+        `${safeCustomerName(x.customer)} <span class="uz-muted">${escHtml(x.customer?.phone || '')}</span>`
       ])));
 
-    html += sec('s-warn', t('secMis'), report.mismatchedCells.length, t('pcs', report.totalMismatchUnits),
-      report.mismatchedCells.length === 0 ? none(t('noMis'), true) :
-      tbl([t('thPid'), t('thQty'), t('thPlanCell'), t('thActualCell')], report.mismatchedCells.map(r => [
-        pidHtml(r),
-        `<span class="r">${escHtml(t('pcs', r.count))}</span>`,
-        `<span class="uz-c s-bad">${escHtml(cellLabel(r.expectedCell))}</span>`,
-        `<span class="uz-c s-ok">${escHtml(r.actualCell)}</span>`
+    html += sectionHtml('s-warn', t('secMis'), r.mismatchedCells.length, t('pcs', r.totalMismatchUnits),
+      r.mismatchedCells.length === 0 ? noneHtml(t('noMis'), true) :
+      tbl([t('thPid'), t('thQty'), t('thPlanCell'), t('thActualCell')], r.mismatchedCells.map(x => [
+        pidHtml(x),
+        `<span class="r">${escHtml(t('pcs', x.count))}</span>`,
+        `<span class="uz-c s-bad">${escHtml(cellLabel(x.expectedCell))}</span>`,
+        `<span class="uz-c s-ok">${escHtml(x.actualCell)}</span>`
       ])));
 
-    html += sec('s-acc', t('secAcc'), report.inAcceptance.length, t('pcs', report.totalAcceptanceUnits),
-      report.inAcceptance.length === 0 ? none(t('noAcc'), false) :
-      tbl([t('thBarcodeLoc'), t('thQty'), t('thShelf'), t('thRec')], report.inAcceptance.map(r => [
-        `<span class="uz-mono">${escHtml(r.code)}</span>`,
-        `<span class="r uz-c s-acc">+${escHtml(t('pcs', r.count))}</span>`,
-        escHtml(`${t('cellWord')} ${r.foundCell}`),
-        `<b>${escHtml(t('recAcc'))}</b>`
-      ])));
-
-    html += sec('s-ret', t('secRet'), report.canceledReturns.length, t('pcs', report.totalReturnUnits),
-      report.canceledReturns.length === 0 ? none(t('noRet'), false) :
-      tbl([t('thBarcodeLoc'), t('thQty'), t('thShelf'), t('thRec')], report.canceledReturns.map(r => [
-        `<span class="uz-mono">${escHtml(r.code)}</span>`,
-        `<span class="r uz-c s-ret">+${escHtml(t('pcs', r.count))}</span>`,
-        escHtml(`${t('cellWord')} ${r.foundCell}`),
+    html += sectionHtml('s-ret', t('secRet'), r.canceledReturns.length, t('pcs', r.totalReturnUnits),
+      r.canceledReturns.length === 0 ? noneHtml(t('noRet'), false) :
+      tbl([t('thBarcodeLoc'), t('thProduct'), t('thQty'), t('thFoundAt'), t('thRec')], r.canceledReturns.map(x => [
+        `<span class="uz-mono">${escHtml(x.code)}</span>`,
+        escHtml(x.title || t('noName')),
+        `<span class="r uz-c s-ret">+${escHtml(t('pcs', x.count))}</span>`,
+        escHtml(`${t('cellWord')} ${x.foundCell}`),
         `<b>${escHtml(t('recRet'))}</b>`
       ])));
 
-    html += sec('s-mut', t('secSur'), report.pureSurplus.length, `+${t('pcs', report.totalSurplusUnits)}`,
-      report.pureSurplus.length === 0 ? none(t('noSur'), false) :
-      tbl([t('thBarcode'), t('thExtra'), t('thFoundAt')], report.pureSurplus.map(r => [
-        `<span class="uz-mono">${escHtml(r.code)}</span>`,
-        `<span class="r uz-c s-bad">+${escHtml(t('pcs', r.qty))}</span>`,
-        escHtml(`${t('cellWord')} ${r.foundCell}`)
+    html += sectionHtml('s-acc', t('unlAccSec'), r.inAcceptance.length, t('pcs', r.totalAcceptanceUnits),
+      r.inAcceptance.length === 0 ? noneHtml(t('noAcc'), true) :
+      tbl([t('thPhoto'), t('thBarcodeLoc'), t('thProduct'), t('thQty'), t('thFoundAt'), t('thStatus')], r.inAcceptance.map(x => [
+        productImgHtml({ imageUrl: x.imageUrl }) || '—',
+        `<span class="uz-mono">${escHtml(x.code)}</span>`,
+        escHtml(x.title || t('noName')),
+        `<span class="r uz-c s-acc">+${escHtml(t('pcs', x.count))}</span>`,
+        escHtml(`${t('cellWord')} ${x.foundCell}`),
+        escHtml(x.statusText || t('statusAcceptanceShort'))
       ])));
 
-    html += sec('s-par', t('secPartner'), partnerAll.length, t('pcs', report.totalPartnerUnits),
-      partnerAll.length === 0 ? none(t('noPartner'), false) :
-      tbl([t('thPid'), t('thStatus'), t('thPlanFact'), t('thLocation'), t('thClient'), t('thRec')], partnerAll.map(p => [
+    html += sectionHtml('s-info', t('unlWmsSec'), r.wmsUnlisted.length, t('pcs', r.totalWmsUnits),
+      r.wmsUnlisted.length === 0 ? noneHtml(t('noWms'), true) :
+      tbl([t('thPhoto'), t('thBarcodeLoc'), t('thProduct'), t('thFoundAt'), t('thWmsRef'), t('thQty'), t('thRec')], r.wmsUnlisted.map(x => [
+        productImgHtml({ imageUrl: x.imageUrl }) || '—',
+        `<span class="uz-mono">${escHtml(x.code)}</span>`,
+        escHtml(x.title || t('noName')),
+        escHtml(`${t('cellWord')} ${x.foundCell}`),
+        refsHtml(x.refs),
+        `<span class="r uz-c s-info">+${escHtml(t('pcs', x.count))}</span>`,
+        `<b>${escHtml(x.inList ? t('recWmsFull') : t('recWmsUnlisted'))}</b>`
+      ])));
+
+    html += sectionHtml('s-mut', t('secSur'), r.pureSurplus.length, `+${t('pcs', r.totalSurplusUnits)}`,
+      r.pureSurplus.length === 0 ? noneHtml(t('noSur'), false) :
+      tbl([t('thBarcode'), t('thProduct'), t('thExtra'), t('thFoundAt')], r.pureSurplus.map(x => [
+        `<span class="uz-mono">${escHtml(x.code)}</span>`,
+        escHtml(x.title || t('noName')),
+        `<span class="r uz-c s-bad">+${escHtml(t('pcs', x.qty))}</span>`,
+        escHtml(`${t('cellWord')} ${x.foundCell}`)
+      ])));
+
+    html += sectionHtml('s-par', t('secPartner'), r.partnerOrders.length, t('pcs', r.totalPartnerUnits),
+      r.partnerOrders.length === 0 ? noneHtml(t('noPartner'), false) :
+      tbl([t('thPid'), t('thStatus'), t('thPlanFact'), t('thLocation'), t('thClient'), t('thRec')], r.partnerOrders.map(p => [
         pidHtml(p),
         `<span class="uz-st ${statusCls(p.status)}">${escHtml(statusText(p.status))}</span>`,
         `<span class="uz-mono">${p.planQty} / ${p.factQty}</span>`,
@@ -2802,18 +3337,65 @@
     $('u-report-screen').innerHTML = html;
   }
 
+  function timeMetaHtml() {
+    const tm = timingSnapshot();
+    const hrs = tm.activeMs / 3600000;
+    const scanned = state.totalScannedUnits;
+    const speed = tm.activeMs >= 60000 && scanned > 0 ? t('speedVal', Math.round(scanned / hrs)) : t('speedNA');
+    const items = [
+      [t('timeStart'), fmtClock(tm.startedAt)],
+      [t('timeTotal'), fmtDur(tm.totalMs)],
+      [t('timeActive'), fmtDur(tm.activeMs)],
+      [t('timeSpeed'), speed]
+    ];
+    return items.map(([k, v]) => `<span class="uz-chip">${escHtml(k)} <b>${escHtml(v)}</b></span>`).join('');
+  }
+
+  // ---------------------------------------------------------------- buyurtmasiz qabul sahifasi
+  function renderUnlistedScreen() {
+    // "Поиск товара" sahifasi: ro'yxatlar yo'q, faqat shtrixkod bo'yicha qidiruv
+    const box = $('u-unlisted-body');
+    if (box) box.innerHTML = '';
+  }
+
+  // Qidiruv natijasi: tovar qayerda ekanini bitta qatorda ko'rsatadi
+  function searchVerdictHtml(info) {
+    let txt;
+    let cls;
+    if (info.accepted.length) { txt = t('msgAcceptanceHint'); cls = 's-acc'; }
+    else if (info.delivered.some(r => state.ordersMap[String(r.b2cOrderId)])) { txt = t('vrdInOrder'); cls = 's-ok'; }
+    else if (info.delivered.length) { txt = t('msgWmsUnlisted'); cls = 's-info'; }
+    else { txt = t('vrdNone'); cls = 's-mut'; }
+    return `<div class="uz-banner ${cls}"><span>${escHtml(txt)}</span></div>`;
+  }
+
+  // Shtrixkod bo'yicha WMS qidiruvi (qo'lda)
+  async function runManualSearch(q) {
+    const box = $('u-srch-result');
+    const code = String(q || '').trim();
+    if (!code || !box) return;
+    box.innerHTML = `<div class="uz-none">${escHtml(t('msgSearching'))}</div>`;
+    state.lookupCache.delete('wms:' + code);
+    const info = await lookupWms(code);
+    if (!info || info.failed || (!info.product && !info.delivered.length && !info.accepted.length)) {
+      box.innerHTML = `<div class="uz-empty">${escHtml(t(info && info.failed ? 'msgWmsFailed' : 'searchNone'))}</div>`;
+      return;
+    }
+    box.innerHTML = searchVerdictHtml(info) + productCardHtml(info.product, true) +
+      `<div class="uz-grp">${escHtml(t('dlvRowsLbl'))}</div>${deliveredRowsHtml(info.delivered)}` +
+      (info.accepted.length ? `<div class="uz-grp">${escHtml(t('accRowsLbl'))}</div>${deliveredRowsHtml(info.accepted)}` : '');
+  }
+
   // ---------------------------------------------------------------- history
   function renderHistoryScreen(filter = '') {
     refreshLocale();
     const box = $('u-hist-container');
     if (!box) return;
     const list = getHistoryList();
-
     if (!list.length) {
       box.innerHTML = `<div class="uz-empty">${escHtml(t('histEmpty'))}</div>`;
       return;
     }
-
     const q = String(filter || '').trim().toLowerCase();
     const items = q ? list.filter(x => JSON.stringify(x).toLowerCase().includes(q)) : list;
     if (!items.length) {
@@ -2854,19 +3436,13 @@
         const found = getHistoryList().find(x => x.id === b.getAttribute('data-id'));
         if (!found) return;
         exportCleanXlsx(found.report, {
-          date: found.date,
-          time: found.time,
-          pvzName: found.pvzName,
-          dpKey: found.dpKey,
-          auditor: found.auditor,
-          totalOrders: found.stats?.totalOrders,
-          totalPlanUnits: found.stats?.totalPlanUnits,
-          totalScanned: found.stats?.totalScanned,
+          date: found.date, time: found.time, pvzName: found.pvzName, dpKey: found.dpKey,
+          auditor: found.auditor, totalOrders: found.stats?.totalOrders,
+          totalPlanUnits: found.stats?.totalPlanUnits, totalScanned: found.stats?.totalScanned,
           timing: found.timing || null
         });
       };
     });
-
     box.querySelectorAll('.u-del').forEach(b => {
       b.onclick = () => {
         if (!confirm(t('confirmDelete'))) return;
@@ -2877,93 +3453,97 @@
     });
   }
 
-  // ---------------------------------------------------------------- telegram config check
-  function tgTokenStatus(tok) {
-    if (!tok) return `<div class="uz-dpst s-bad">${escHtml(t('tgNeedToken'))}</div>`;
-    if (!TG_TOKEN_RE.test(tok)) return `<div class="uz-dpst s-bad">${escHtml(t('tgBadToken', TG_BOT_PREFIX))}</div>`;
-    return `<div class="uz-dpst s-ok">${escHtml(t('tgTokenFormatOk'))}</div>`;
-  }
-
-  // Inventni boshlashdan oldin: token, chat ID lar va tokenning haqiqiyligi (getMe) tekshiriladi
-  async function checkTelegramConfig() {
-    const token = getTgToken();
-    if (!token) return t('tgNeedToken');
-    if (!TG_TOKEN_RE.test(token)) return t('tgBadToken', TG_BOT_PREFIX);
-    const chats = getTgChats();
-    if (!chats.length) return t('tgNeedChat');
-    if (chats.some(c => !TG_CHAT_RE.test(c))) return t('tgBadChat');
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 10000);
-      const res = await fetch(`https://api.telegram.org/bot${token}/getMe`, { signal: ctrl.signal });
-      clearTimeout(timer);
-      const j = await res.json().catch(() => null);
-      if (!res.ok || !j || !j.ok) return t('tgCheckFail');
-    } catch (e) {
-      return t('tgCheckFail');
-    }
-    return '';
-  }
-
-  // ---------------------------------------------------------------- settings screen
-  function settingRow(key, title, desc, control) {
-    return `<div class="uz-setrow">
-      <div class="uz-setinfo"><b>${escHtml(title)}</b><span class="uz-muted">${escHtml(desc)}</span></div>
-      <div class="uz-setctl">${control}</div>
-    </div>`;
+  // ---------------------------------------------------------------- settings
+  function setRow(title, desc, control) {
+    return `<div class="uz-setrow"><div class="uz-setinfo"><b>${escHtml(title)}</b><span class="uz-muted">${escHtml(desc)}</span></div><div class="uz-setctl">${control}</div></div>`;
   }
 
   function toggleCtl(key, on) {
-    return `<button type="button" class="uz-toggle ${on ? 'on' : ''}" data-set="${key}" data-type="bool" aria-pressed="${on}">
-      <span class="uz-toggle-k"></span><span class="uz-toggle-t">${escHtml(on ? t('setOn') : t('setOff'))}</span></button>`;
+    return `<button type="button" class="uz-toggle ${on ? 'on' : ''}" data-set="${key}" data-type="bool" aria-pressed="${!!on}"><span class="uz-toggle-k"></span><span>${escHtml(on ? t('setOn') : t('setOff'))}</span></button>`;
+  }
+
+  function numCtl(key, val, min, max) {
+    return `<input type="number" class="uz-in uz-in-sm" data-set="${key}" data-type="num" min="${min}" max="${max}" value="${val}">`;
+  }
+
+  function selCtl(key, opts, cur) {
+    return `<select class="uz-in uz-in-sm" data-set="${key}" data-type="enum">${opts.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${escHtml(l)}</option>`).join('')}</select>`;
   }
 
   function renderSettingsScreen() {
     refreshLocale();
-    const s = getSettings();
-    const langOpts = [['auto', t('langAuto')], ['ru', 'Русский'], ['uz', "O'zbekcha"]]
-      .map(([v, label]) => `<option value="${v}" ${s.lang === v ? 'selected' : ''}>${escHtml(label)}</option>`).join('');
-
-    const rows = [
-      settingRow('sound', t('setSound'), t('setSoundD'), toggleCtl('sound', s.sound)),
-      settingRow('tgToken', t('setTgTok'), t('setTgTokD'),
-        `<input type="text" class="uz-in uz-in-wide" data-set="tgToken" data-type="str" autocomplete="off" spellcheck="false" placeholder="${escHtml(TG_BOT_PREFIX)}..." value="${escHtml(s.tgToken)}">${tgTokenStatus(s.tgToken)}`),
-      settingRow('autoFocus', t('setFocus'), t('setFocusD'), toggleCtl('autoFocus', s.autoFocus)),
-      settingRow('hotkeys', t('setHot'), t('setHotD'), toggleCtl('hotkeys', s.hotkeys)),
-      settingRow('idleMinutes', t('setIdle'), t('setIdleD'),
-        `<input type="number" class="uz-in uz-in-sm" data-set="idleMinutes" data-type="num" min="1" max="10" value="${s.idleMinutes}">`),
-      settingRow('lang', t('setLang'), t('setLangD'),
-        `<select class="uz-in uz-in-sm" data-set="lang" data-type="enum">${langOpts}</select>`)
+    const root = $('u-settings-screen');
+    if (!root) return;
+    const grp = (title, rows) => `<div class="uz-grp">${escHtml(title)}</div><div class="uz-card uz-setcard">${rows.join('')}</div>`;
+    root.innerHTML = [
+      grp(t('gScanner'), [
+        setRow(t('setSound'), t('setSoundD'), toggleCtl('sound', S.sound)),
+        setRow(t('setVolume'), t('setVolumeD'), `<div class="uz-range-w"><input type="range" class="uz-range" data-set="volume" data-type="range" min="0" max="100" value="${S.volume}"><b id="u-vol-lbl">${S.volume}%</b></div>`),
+        setRow(t('setFocus'), t('setFocusD'), toggleCtl('autoFocus', S.autoFocus)),
+        setRow(t('setHot'), t('setHotD'), toggleCtl('hotkeys', S.hotkeys))
+      ]),
+      grp(t('gWms'), [
+        setRow(t('setLookup'), t('setLookupD'), toggleCtl('autoLookup', S.autoLookup)),
+        setRow(t('setImages'), t('setImagesD'), toggleCtl('showImages', S.showImages))
+      ]),
+      grp(t('gReport'), [
+        setRow(t('setTgTok'), t('setTgTokD'), `<input type="text" class="uz-in uz-in-wide" data-set="tgToken" data-type="str" autocomplete="off" spellcheck="false" placeholder="${escHtml(TG_BOT_PREFIX)}..." value="${escHtml(S.tgToken)}">`),
+        setRow(t('setAutoDl'), t('setAutoDlD'), toggleCtl('autoDownload', S.autoDownload)),
+        setRow(t('setHistLimit'), t('setHistLimitD'), numCtl('historyLimit', S.historyLimit, 20, 300))
+      ]),
+      grp(t('gView'), [
+        setRow(t('setLang'), t('setLangD'), selCtl('lang', [['auto', t('langAuto')], ['ru', 'Русский'], ['uz', "O'zbekcha"]], S.lang)),
+        setRow(t('setFont'), t('setFontD'), selCtl('fontSize', [['normal', t('fontNormal')], ['large', t('fontLarge')]], S.fontSize)),
+        setRow(t('setCompact'), t('setCompactD'), toggleCtl('compact', S.compact))
+      ]),
+      grp(t('gSystem'), [
+        setRow(t('setIdle'), t('setIdleD'), numCtl('idleMinutes', S.idleMinutes, 1, 10)),
+        setRow(t('setConfirm'), t('setConfirmD'), toggleCtl('confirmReset', S.confirmReset)),
+        setRow(t('setVersion'), t('setVersionD'), `<b class="uz-mono">v${VERSION}</b>`)
+      ]),
+      `<div class="uz-setfoot"><span class="uz-muted" id="u-set-msg"></span><div class="uz-acts">
+        <button type="button" class="uz-btn danger" id="u-set-clear">${escHtml(t('setClear'))}</button>
+        <button type="button" class="uz-btn ghost" id="u-set-reset">${escHtml(t('setReset'))}</button>
+      </div></div>`
     ].join('');
 
-    $('u-settings-screen').innerHTML = `
-      <div class="uz-card uz-setcard">${rows}</div>
-      <div class="uz-setfoot">
-        <span class="uz-muted" id="u-set-msg"></span>
-        <button type="button" class="uz-btn danger" id="u-set-reset">${escHtml(t('setReset'))}</button>
-      </div>`;
-
-    const root = $('u-settings-screen');
     root.querySelectorAll('[data-set]').forEach(el => {
       const key = el.getAttribute('data-set');
       const type = el.getAttribute('data-type');
-      const apply = () => {
-        let val;
-        if (type === 'bool') val = !(el.classList.contains('on'));
-        else val = el.value;
-        setSetting(key, val);
-        renderSettingsScreen();
-        flashSettingsMsg(t('setSaved'));
-      };
-      if (type === 'bool') el.onclick = apply;
-      else el.onchange = apply;
+      if (type === 'bool') {
+        el.onclick = () => { setSetting(key, !el.classList.contains('on')); afterSettingsChange(); };
+      } else if (type === 'range') {
+        el.oninput = () => {
+          setSetting(key, el.value);
+          const l = $('u-vol-lbl');
+          if (l) l.textContent = S.volume + '%';
+        };
+      } else {
+        el.onchange = () => { setSetting(key, el.value); afterSettingsChange(); };
+      }
     });
-    $('u-set-reset').onclick = () => {
-      try { localStorage.removeItem(SETTINGS_KEY); } catch (e) {}
-      applySettings();
+    $('u-set-clear').onclick = () => {
+      if (!confirm(t('setClearAsk'))) return;
+      writeHistory([]);
       renderSettingsScreen();
+      flashSettingsMsg(t('setClearOk'));
+    };
+    $('u-set-reset').onclick = () => {
+      const savedTok = S.tgToken;
+      try { localStorage.removeItem(SETTINGS_KEY); } catch (e) {}
+      setSetting('tgToken', savedTok);
+      afterSettingsChange();
       flashSettingsMsg(t('setResetOk'));
     };
+  }
+
+  function afterSettingsChange() {
+    refreshLocale(true);
+    applyStaticTexts();
+    updateSidePvz();
+    updatePageHead(state.screen);
+    renderSettingsScreen();
+    flashSettingsMsg(t('setSaved'));
   }
 
   function flashSettingsMsg(text) {
@@ -2972,101 +3552,6 @@
     el.textContent = text;
     clearTimeout(flashSettingsMsg._t);
     flashSettingsMsg._t = setTimeout(() => { if (el) el.textContent = ''; }, 2000);
-  }
-
-  // ---------------------------------------------------------------- setup / flow
-  function fillSetup() {
-    const detectedName = detectPvzNameFromHeader();
-    const liveDpKey = detectLiveDpKey();
-    if (detectedName && detectedName !== 'ПВЗ') state.activePvzName = detectedName;
-    if (liveDpKey) state.dpKey = liveDpKey;
-    $('u-pvz-name-input').value = state.activePvzName;
-    $('u-pvz-dpkey-input').value = state.dpKey || '';
-    $('u-issue-count').textContent = detectOrdersCount();
-    if (state.dpKey) setDpStatus('idle', t('dpNotChecked'));
-    else setDpStatus('bad', t('dpEmpty'));
-  }
-
-  function restartRevision() {
-    if (state.totalScannedUnits > 0 && !state.savedInSession && !confirm(t('restartConfirm'))) return;
-    resetInventoryState();
-    resetTiming();
-    state.workScreen = 'start';
-    fillSetup();
-    showScreen('start');
-  }
-
-  // Tugma bosilganda: avval ID WMS'da tekshiriladi, keyin yuklash boshlanadi
-  async function onLoadClick() {
-    if (state.loading) return;
-    const btn = $('u-load-btn');
-    const prog = $('u-progress');
-    const pvzName = $('u-pvz-name-input').value.trim();
-    const dpKey = $('u-pvz-dpkey-input').value.trim();
-
-    if (state.totalScannedUnits > 0 && !state.savedInSession && !confirm(t('restartConfirm'))) return;
-
-    const tgErr = await checkTelegramConfig();
-    if (tgErr) {
-      setDpStatus('bad', tgErr);
-      alert(tgErr);
-      return;
-    }
-
-    state.loading = true;
-    btn.disabled = true;
-    btn.textContent = t('loadingBtn');
-    prog.textContent = t('dpChecking');
-    setDpStatus('busy', t('dpChecking'));
-
-    try {
-      const check = await validateDpKey(dpKey);
-
-      // Sahifadagi "К выдаче" soni bilan solishtirish (agar WMS jami sonini bersa)
-      const pageCount = readIssueCountStrict();
-      if (check.total != null && pageCount != null && check.total !== pageCount) {
-        if (!confirm(t('dpMismatch', pageCount, check.total))) {
-          setDpStatus('idle', t('dpNotChecked'));
-          prog.textContent = '';
-          return;
-        }
-      }
-
-      setDpStatus('ok', t('dpOk', dpKey));
-      state.activePvzName = pvzName || state.activePvzName;
-      state.dpKey = dpKey;
-
-      await loadInventoryData(msg => { prog.textContent = msg; });
-      startTiming();
-      prog.textContent = '';
-      showScreen('scan');
-    } catch (err) {
-      prog.textContent = '';
-      setDpStatus('bad', err.message);
-      alert(err.message);
-    } finally {
-      state.loading = false;
-      btn.disabled = false;
-      btn.textContent = t('loadBtn');
-    }
-  }
-
-  function openModal() {
-    refreshLocale(true);
-    ensureModal();
-    applyStaticTexts();
-    $('uzum-inv-modal').style.display = 'flex';
-
-    if (state.screen === 'history') {
-      showScreen('history');
-    } else if (state.screen === 'settings') {
-      showScreen('settings');
-    } else if (state.workScreen === 'scan' || state.workScreen === 'report') {
-      showScreen(state.workScreen);
-    } else {
-      fillSetup();
-      showScreen('start');
-    }
   }
 
   // ---------------------------------------------------------------- modal
@@ -3088,13 +3573,16 @@
           </div>
           <nav class="uz-nav">
             <button type="button" class="uz-navbtn active" id="u-tab-new"><span class="uz-navic">＋</span><span id="u-tab-new-t"></span></button>
+            <button type="button" class="uz-navbtn" id="u-tab-unlisted"><span class="uz-navic">◈</span><span id="u-tab-unlisted-t"></span><span class="uz-badge" id="u-badge-unl" style="display:none">0</span></button>
+            <button type="button" class="uz-navbtn" id="u-tab-history"><span class="uz-navic">▤</span><span id="u-tab-history-t"></span></button>
           </nav>
           <div class="uz-pvzcard">
             <span class="uz-lbl" id="u-side-lbl"></span>
             <b id="u-side-pvz">—</b>
+            <span class="uz-lbl" id="u-side-dplbl"></span>
+            <small id="u-side-dp">—</small>
           </div>
           <nav class="uz-navbottom">
-            <button type="button" class="uz-navbtn" id="u-tab-history"><span class="uz-navic">▤</span><span id="u-tab-history-t"></span></button>
             <button type="button" class="uz-navbtn" id="u-tab-settings"><span class="uz-navic">⚙</span><span id="u-tab-settings-t"></span></button>
           </nav>
         </aside>
@@ -3119,23 +3607,18 @@
             <section id="u-start-screen" class="uz-setup" style="display:none">
               <div class="uz-card">
                 <div class="uz-hero" aria-hidden="true">📦</div>
-                <div class="uz-form">
-                  <div class="uz-field">
-                    <label class="uz-lbl" for="u-pvz-name-input" id="u-lbl-pvz"></label>
-                    <input type="text" id="u-pvz-name-input" class="uz-in" autocomplete="off">
-                  </div>
-                  <div class="uz-field">
-                    <label class="uz-lbl" for="u-pvz-dpkey-input" id="u-lbl-dpkey"></label>
-                    <input type="text" id="u-pvz-dpkey-input" class="uz-in" autocomplete="off" inputmode="numeric">
-                  </div>
+                <div class="uz-infos">
+                  <div class="uz-info" id="u-i-pvz"><span class="uz-lbl" id="u-li-pvz"></span><b>—</b></div>
+                  <div class="uz-info" id="u-i-dp"><span class="uz-lbl" id="u-li-dp"></span><b>—</b></div>
+                  <div class="uz-info" id="u-i-orders"><span class="uz-lbl" id="u-li-orders"></span><b>—</b></div>
+                  <div class="uz-info" id="u-i-tg"><span class="uz-lbl" id="u-li-tg"></span><b>—</b></div>
                 </div>
-                <div class="uz-issue">
-                  <span class="uz-lbl" id="u-lbl-issue"></span>
-                  <b id="u-issue-count">—</b>
+                <div id="u-detect-status" class="uz-dpst s-mut"></div>
+                <div id="u-admin" class="uz-admin" style="display:none"></div>
+                <div class="uz-setup-acts">
+                  <button type="button" id="u-detect-btn" class="uz-btn ghost"></button>
+                  <button type="button" id="u-load-btn" class="uz-btn pri big" disabled></button>
                 </div>
-                <div class="uz-note" id="u-ordersnote"></div>
-                <div id="u-dp-status" class="uz-dpst s-mut"></div>
-                <div style="margin-top:18px"><button type="button" id="u-load-btn" class="uz-btn pri big"></button></div>
                 <div id="u-progress" class="uz-prog"></div>
               </div>
             </section>
@@ -3155,13 +3638,8 @@
               <div class="uz-meter"><div id="u-bar-fill"></div></div>
               <div class="uz-barrow">
                 <span class="uz-barlbl" id="u-bar-label"></span>
-                <span class="uz-timer">
-                  <span id="u-lbl-timer"></span>
-                  <b id="u-timer">00:00:00</b>
-                  <span id="u-timer-total"></span>
-                </span>
+                <span class="uz-timer"><span id="u-lbl-timer"></span><b id="u-timer">00:00:00</b><span id="u-timer-total"></span></span>
               </div>
-
               <div class="uz-work">
                 <div class="uz-cellcard">
                   <span class="uz-lbl" id="u-lbl-cell"></span>
@@ -3171,19 +3649,31 @@
                   <span class="uz-lbl" id="u-lbl-last"></span>
                   <div id="u-last-barcode" class="uz-code">—</div>
                   <div id="u-scan-hint" class="uz-hint"></div>
+                  <div id="u-product"></div>
                 </div>
               </div>
-
               <div class="uz-scanrow">
                 <input type="text" id="u-barcode-input" class="uz-scan" autocomplete="off" spellcheck="false">
                 <button type="button" id="u-undo-btn" class="uz-btn"></button>
               </div>
-
               <div class="uz-listh"><span id="u-lbl-cell-items"></span></div>
               <div id="u-cell-items" class="uz-list"></div>
             </section>
 
             <section id="u-report-screen" style="display:none"></section>
+
+            <section id="u-unlisted-screen" style="display:none">
+              <div class="uz-card uz-search">
+                <span class="uz-lbl" id="u-lbl-search"></span>
+                <div class="uz-scanrow">
+                  <input type="text" id="u-srch-input" class="uz-scan" autocomplete="off" spellcheck="false">
+                  <button type="button" id="u-srch-btn" class="uz-btn pri"></button>
+                </div>
+                <div class="uz-note" id="u-srch-hint"></div>
+                <div id="u-srch-result"></div>
+              </div>
+              <div id="u-unlisted-body"></div>
+            </section>
 
             <section id="u-history-screen" style="display:none">
               <input type="search" id="u-hist-search" class="uz-hsearch">
@@ -3197,21 +3687,27 @@
     `;
     document.body.appendChild(modal);
 
-    // Faollikni kuzatish: ish vaqti shu hodisalar orqali hisoblanadi
+    // Ish vaqti faollik orqali hisoblanadi
     modal.addEventListener('keydown', () => markActivity(), true);
     modal.addEventListener('pointerdown', () => markActivity(), true);
+    // data-go ko'rsatkichlari (hisobotdagi plitkalar, banner)
+    modal.addEventListener('click', e => {
+      const go = e.target.closest && e.target.closest('[data-go]');
+      if (go) showScreen(go.getAttribute('data-go'));
+    });
 
     $('u-close').onclick = closeModal;
     $('u-tab-new').onclick = () => showScreen(state.workScreen || 'start');
+    $('u-tab-unlisted').onclick = () => showScreen('unlisted');
     $('u-tab-history').onclick = () => showScreen('history');
     $('u-tab-settings').onclick = () => showScreen('settings');
     $('u-hist-search').oninput = e => renderHistoryScreen(e.target.value);
+    $('u-detect-btn').onclick = () => runAutoDetect();
     $('u-load-btn').onclick = onLoadClick;
     $('u-undo-btn').onclick = () => { undoLastScan(); focusScanInput(); };
-
-    $('u-pvz-dpkey-input').addEventListener('input', e => {
-      if (e.target.value.trim()) setDpStatus('idle', t('dpNotChecked'));
-      else setDpStatus('bad', t('dpEmpty'));
+    $('u-srch-btn').onclick = () => runManualSearch($('u-srch-input').value);
+    $('u-srch-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); runManualSearch(e.target.value); }
     });
 
     const scanInp = $('u-barcode-input');
@@ -3225,16 +3721,203 @@
     });
     scanInp.addEventListener('blur', () => {
       setTimeout(() => {
-        if (AUTO_FOCUS && isScanningActive() && !isTypingElsewhere()) focusScanInput();
+        if (S.autoFocus && isScanningActive() && !isTypingElsewhere()) focusScanInput();
       }, 60);
     });
     $('u-scan-screen').addEventListener('click', e => {
       if (!e.target.closest('button,input')) focusScanInput();
     });
+    applyModalClasses();
+  }
+
+  function applyStaticTexts() {
+    const set = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
+    set('u-app-name', t('appName'));
+    set('u-tab-new-t', t('navNew'));
+    set('u-tab-unlisted-t', t('navUnl'));
+    set('u-tab-history-t', t('navHist'));
+    set('u-tab-settings-t', t('navSet'));
+    set('u-side-lbl', t('pvz'));
+    set('u-side-dplbl', t('sideDp'));
+    set('u-step-1', t('stepParams'));
+    set('u-step-2', t('stepScan'));
+    set('u-step-3', t('stepReport'));
+    set('u-li-pvz', t('infoPvz'));
+    set('u-li-dp', t('infoDp'));
+    set('u-li-orders', t('infoOrders'));
+    set('u-li-tg', t('infoTg'));
+    set('u-detect-btn', t('detectBtn'));
+    set('u-load-btn', state.loading ? t('loadingBtn') : t('loadBtn'));
+    set('u-lbl-stat-orders', t('statOrders'));
+    set('u-lbl-stat-plan', t('statPlan'));
+    set('u-lbl-stat-scanned', t('statScanned'));
+    set('u-lbl-timer', t('timerLabel'));
+    set('u-lbl-cell', t('cellActive'));
+    set('u-lbl-last', t('lastBarcode'));
+    set('u-undo-btn', t('undo'));
+    set('u-lbl-cell-items', t('cellItems'));
+    set('u-lbl-search', t('lblSearch'));
+    set('u-srch-btn', t('srchBtn'));
+    set('u-srch-hint', t('searchHint'));
+    const close = $('u-close');
+    if (close) { close.title = t('close'); close.setAttribute('aria-label', t('close')); }
+    const scanInp = $('u-barcode-input');
+    if (scanInp) scanInp.placeholder = t('scanPlaceholder');
+    const srch = $('u-srch-input');
+    if (srch) srch.placeholder = t('srchPh');
+    const hs = $('u-hist-search');
+    if (hs) hs.placeholder = t('histSearch');
+  }
+
+  function updateSteps(name) {
+    const order = ['start', 'scan', 'report'];
+    const cur = order.indexOf(name);
+    const modal = $('uzum-inv-modal');
+    if (!modal) return;
+    modal.querySelectorAll('.uz-step').forEach(el => {
+      const idx = order.indexOf(el.dataset.step);
+      el.classList.toggle('done', cur > idx);
+      el.classList.toggle('on', cur === idx);
+    });
+  }
+
+  function renderHeadActions(name) {
+    const box = $('u-head-actions');
+    if (!box) return;
+    let html = '';
+    if (name === 'scan') {
+      html = `<button type="button" class="uz-btn ghost" id="u-restart-btn">${escHtml(t('restartBtn'))}</button>` +
+             `<button type="button" class="uz-btn pri" id="u-finish-btn">${escHtml(t('finish'))}</button>`;
+    } else if (name === 'report') {
+      html = `<button type="button" class="uz-btn ghost" id="u-back-btn">${escHtml(t('btnBack'))}</button>` +
+             `<button type="button" class="uz-btn" id="u-xlsx-btn">${escHtml(t('btnXlsx'))}</button>` +
+             `<button type="button" class="uz-btn ok" id="u-save-btn" ${state.savedInSession ? 'disabled' : ''}>${escHtml(state.savedInSession ? t('btnSaved') : t('btnSave'))}</button>`;
+    }
+    box.innerHTML = html;
+    const bind = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+    bind('u-restart-btn', restartRevision);
+    bind('u-finish-btn', () => showScreen('report'));
+    bind('u-back-btn', () => showScreen('scan'));
+    bind('u-xlsx-btn', exportCurrentXlsx);
+    bind('u-save-btn', saveAuditPermanently);
+  }
+
+  function updatePageHead(name) {
+    const pvz = state.activePvzName || '—';
+    const map = {
+      start: [t('setupTitle'), t('setupHint')],
+      scan: [t('scanTitle', pvz), t('scanSub')],
+      report: [t('reportTitle', pvz), t('reportSub')],
+      unlisted: [t('unlTitle'), t('unlSub')],
+      history: [t('histTitle'), t('histSub')],
+      settings: [t('setTitle'), t('setSub')]
+    };
+    const pair = map[name] || map.start;
+    $('u-h1').textContent = pair[0];
+    $('u-sub').textContent = pair[1];
+    const steps = $('u-steps');
+    if (steps) steps.style.display = ['history', 'settings', 'unlisted'].includes(name) ? 'none' : '';
+    updateSteps(name);
+    renderHeadActions(name);
+  }
+
+  function showScreen(name) {
+    if (name === 'start') renderSetup();
+    if (name === 'report') renderReportScreen();
+    if (name === 'unlisted') renderUnlistedScreen();
+    if (name === 'history') renderHistoryScreen($('u-hist-search') ? $('u-hist-search').value : '');
+    if (name === 'settings') renderSettingsScreen();
+    state.screen = name;
+    if (['start', 'scan', 'report'].includes(name)) state.workScreen = name;
+    ['start', 'scan', 'report', 'unlisted', 'history', 'settings'].forEach(n => {
+      const el = $(`u-${n}-screen`);
+      if (el) el.style.display = n === name ? '' : 'none';
+    });
+    $('u-tab-new').classList.toggle('active', ['start', 'scan', 'report'].includes(name));
+    $('u-tab-unlisted').classList.toggle('active', name === 'unlisted');
+    $('u-tab-history').classList.toggle('active', name === 'history');
+    $('u-tab-settings').classList.toggle('active', name === 'settings');
+    updateSidePvz();
+    updatePageHead(name);
+    if (name === 'scan') focusScanInput();
+  }
+
+  // ---------------------------------------------------------------- flow
+  function restartRevision() {
+    if (state.totalScannedUnits > 0 && !state.savedInSession && S.confirmReset && !confirm(t('restartConfirm'))) return;
+    resetInventoryState();
+    resetTiming();
+    state.workScreen = 'start';
+    showScreen('start');
+  }
+
+  async function onLoadClick() {
+    if (state.loading) return;
+    if (state.totalScannedUnits > 0 && !state.savedInSession && S.confirmReset && !confirm(t('restartConfirm'))) return;
+    const prog = $('u-progress');
+    if (state.detectStatus !== 'ok') {
+      const ok = await runAutoDetect();
+      if (!ok) return;
+    }
+    const tgErr = await checkTelegramConfig();
+    if (tgErr) {
+      alert(tgErr);
+      return;
+    }
+
+    state.loading = true;
+    const btn = $('u-load-btn');
+    btn.disabled = true;
+    btn.textContent = t('loadingBtn');
+    try {
+      const probe = await probeDpKey(state.dpKey);
+      if (!probe.ok) throw new Error(t('dpInvalid', state.dpKey));
+      const pageCount = readIssueCountStrict();
+      if (probe.exact && pageCount != null && probe.total !== pageCount) {
+        if (!confirm(t('dpMismatch', pageCount, probe.total))) return;
+      }
+      await loadInventoryData(state.dpKey, msg => { prog.textContent = msg; });
+      startTiming();
+      prog.textContent = '';
+      showScreen('scan');
+    } catch (err) {
+      prog.textContent = '';
+      alert(err.message);
+    } finally {
+      state.loading = false;
+      btn.textContent = t('loadBtn');
+      renderSetup();
+    }
+  }
+
+  function openModal() {
+    refreshLocale(true);
+    ensureModal();
+    applyStaticTexts();
+    $('uzum-inv-modal').style.display = 'flex';
+    if (['history', 'settings', 'unlisted'].includes(state.screen)) {
+      showScreen(state.screen);
+    } else if (state.workScreen === 'scan' || state.workScreen === 'report') {
+      showScreen(state.workScreen);
+    } else {
+      showScreen('start');
+      if (!state.detecting) runAutoDetect();
+    }
+    updateBadges();
+  }
+
+  function closeOnEscape(e) {
+    if (e.key === 'Escape' && isModalOpen()) closeModal();
+    // Ctrl+Z — oxirgi skanni bekor qilish (sozlamada yoqilgan bo'lsa)
+    if (S.hotkeys && isScanningActive() && (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey && e.key.toLowerCase() === 'z' && !isTypingElsewhere()) {
+      e.preventDefault();
+      undoLastScan();
+      focusScanInput();
+    }
   }
 
   // ---------------------------------------------------------------- button position
-  // Tugma body'ga qo'shiladi va PVZ tanlash maydonining chap tomonida turadi.
   let anchorEl = null;
   let anchorSearchAt = 0;
   let lastPos = '';
@@ -3255,7 +3938,6 @@
   function positionButton() {
     const btn = $('uzum-inv-btn');
     if (!btn) return;
-
     const anchor = getAnchor();
     const bw = btn.offsetWidth || 170;
     const bh = btn.offsetHeight || 38;
@@ -3301,19 +3983,9 @@
     if (btn.textContent !== label) btn.textContent = label;
   }
 
-  function closeOnEscape(e) {
-    if (e.key === 'Escape' && isModalOpen()) closeModal();
-    // Ctrl+Z — oxirgi skanni bekor qilish (sozlamada yoqilgan bo'lsa)
-    if (HOTKEYS_ON && isScanningActive() && (e.ctrlKey || e.metaKey) &&
-        !e.shiftKey && e.key.toLowerCase() === 'z' && !isTypingElsewhere()) {
-      e.preventDefault();
-      undoLastScan();
-      focusScanInput();
-    }
-  }
-
   // ---------------------------------------------------------------- boot
   window.__uzumState = state;
+  applySettings();
   refreshLocale(true);
   ensureStyle();
   ensureModal();
