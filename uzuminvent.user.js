@@ -23,6 +23,17 @@
   const API_DELIVERED = 'https://api-wms.uzum.uz/de/v2/order/sku/search/delivered';
   const API_ACCEPTANCE = 'https://api-wms.uzum.uz/de/v2/order/sku/search/acceptance';
   const API_ALL_BASE = 'https://api-wms.uzum.uz/de/delivery-point/all-base';
+  const ALLOWED_PATHS = new Set([
+    '/ISSUANCE/ORDERS/DEFAULT',
+    '/ISSUANCE/ORDERS/DELIVERED',
+    '/ISSUANCE/ORDERS/CHECKING_BY_CUSTOMER',
+    '/ISSUANCE/ORDERS/WAITING_RETURN',
+    '/ISSUANCE/ORDERS/ISSUED'
+  ]);
+  const isAllowedPage = () => {
+    const p = String(location.pathname || '').replace(/\/+$/, '').toUpperCase();
+    return ALLOWED_PATHS.has(p);
+  };
   const HISTORY_KEY = 'uzum_inventory_history';
   const SETTINGS_KEY = 'uzum_inventory_settings';
   const NO_CELL = 'БЕЗ_ЯЧЕЙКИ';
@@ -5027,6 +5038,7 @@
   }
 
   function openModal() {
+    if (!isAllowedPage()) return;
     applySettings();
     refreshLocale(true);
     ensureModal();
@@ -5039,8 +5051,23 @@
     if (state.detectStatus === 'idle') runAutoDetect();
   }
 
-  // ---------------------------------------------------------------- launcher button
+  // ---------------------------------------------------------------- launcher button & route guard
+  function syncRouteVisibility() {
+    const allowed = isAllowedPage();
+    if (!allowed) {
+      const btn = $('uzum-inv-btn');
+      if (btn) btn.style.display = 'none';
+      if (isModalOpen()) closeModal();
+      return;
+    }
+    mountButton();
+    const btn = $('uzum-inv-btn');
+    if (btn) btn.style.display = 'inline-flex';
+    positionButton();
+  }
+
   function mountButton() {
+    if (!isAllowedPage()) return;
     ensureStyle();
     let btn = $('uzum-inv-btn');
     if (!btn) {
@@ -5052,12 +5079,17 @@
       document.body.appendChild(btn);
     }
     btn.classList.toggle('uz-light', S.theme === 'light');
+    btn.style.display = 'inline-flex';
     positionButton();
   }
 
   function positionButton() {
     const btn = $('uzum-inv-btn');
     if (!btn) return;
+    if (!isAllowedPage()) {
+      btn.style.display = 'none';
+      return;
+    }
     const dd = findPvzDropdown();
     const bw = btn.offsetWidth || 150;
     if (dd) {
@@ -5096,11 +5128,38 @@
 
   applySettings();
   refreshLocale(true);
-  mountButton();
+  syncRouteVisibility();
   updateBadges();
 
+  let lastHref = location.href;
   let posTimer = null;
+  const checkRoute = () => {
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      syncRouteVisibility();
+    }
+  };
+  if (!window.__uzumHistoryPatched) {
+    const oPush = history.pushState;
+    const oReplace = history.replaceState;
+    history.pushState = function (...args) {
+      const r = oPush.apply(this, args);
+      setTimeout(checkRoute, 0);
+      return r;
+    };
+    history.replaceState = function (...args) {
+      const r = oReplace.apply(this, args);
+      setTimeout(checkRoute, 0);
+      return r;
+    };
+    window.__uzumHistoryPatched = true;
+  }
+  window.addEventListener('popstate', checkRoute);
+  window.addEventListener('hashchange', checkRoute);
+
   const schedulePos = () => {
+    checkRoute();
+    if (!isAllowedPage()) return;
     clearTimeout(posTimer);
     posTimer = setTimeout(positionButton, 120);
   };
