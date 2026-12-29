@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Uzum Ревизор ПВЗ
 // @namespace    https://dp.uzum.uz/
-// @version      2.0.0
-// @description  Ревизия склада ПВЗ Uzum Market v2: авто-определение ПВЗ и ID точки, потоварная инвентаризация, приёмка, возвраты, пересорт, партнёрские заказы (SX/RX), поиск товара в WMS по SKU, отдельная страница приёмки без заказа, история и Excel-акт
+// @version      2.3.0
+// @description  Ревизия склада ПВЗ Uzum Market v2.3: Obsidian Aurora дизайн (Dark/Light), скрытые Chat ID, экспорт/импорт настроек с токеном, названия и фото товаров в недостачах, авто-определение ПВЗ и ID точки, потоварная инвентаризация, приёмка, возвраты, пересорт, партнёрские заказы (SX/RX), поиск в WMS, история и Excel
 // @author       Хожиев Сухроб
 // @match        https://dp.uzum.uz/*
 // @icon         https://dp.uzum.uz/favicon.ico
@@ -16,16 +16,17 @@
   if (window.__uzumInvLoaded) return;
   window.__uzumInvLoaded = true;
 
-  const VERSION = '2.0.0';
+  const VERSION = '2.3.0';
   const API = 'https://api-wms.uzum.uz/de/delivery-point';
   const API_V3 = 'https://api-wms.uzum.uz/de/v3/delivery-point';
   const API_SKU = 'https://api-wms.uzum.uz/or/sku/basic';
   const API_DELIVERED = 'https://api-wms.uzum.uz/de/v2/order/sku/search/delivered';
   const API_ACCEPTANCE = 'https://api-wms.uzum.uz/de/v2/order/sku/search/acceptance';
+  const API_ALL_BASE = 'https://api-wms.uzum.uz/de/delivery-point/all-base';
   const HISTORY_KEY = 'uzum_inventory_history';
   const SETTINGS_KEY = 'uzum_inventory_settings';
   const NO_CELL = 'БЕЗ_ЯЧЕЙКИ';
-  const BTN_GAP = 40;
+  const BTN_GAP = 14;
   const RING_R = 32;
   const RING_C = 2 * Math.PI * RING_R;
   const DELIVERED_PAGE = 500;
@@ -46,20 +47,23 @@
 
   // ---------------------------------------------------------------- settings
   const SETTINGS_DEFAULTS = {
-    sound: true,          // skaner ovozlari
-    volume: 80,           // ovoz balandligi, 0-100
-    tgToken: '',          // Telegram bot tokeni
-    autoDownload: true,   // saqlashda Excel avtomatik yuklansin
-    autoFocus: true,      // skaner maydonini avtomatik fokus
-    idleMinutes: 2,       // tanaffus chegarasi (daqiqa)
-    lang: 'auto',         // auto | ru | uz
-    hotkeys: true,        // Ctrl+Z — oxirgi skanni bekor qilish
-    autoLookup: true,     // ro'yxatda yo'q kodni WMS da qidirish
-    showImages: true,     // tovar rasmini ko'rsatish
-    fontSize: 'normal',   // normal | large
-    compact: false,       // ixcham ko'rinish
-    historyLimit: 100,    // arxivda saqlanadigan ревизиялар soni
-    confirmReset: true    // yangi ревизия oldidan tasdiqlash
+    sound: true,               // skaner ovozlari
+    volume: 80,                // ovoz balandligi, 0-100
+    tgToken: '',               // Telegram bot tokeni
+    autoDownload: true,        // saqlashda Excel avtomatik yuklansin
+    autoFocus: true,           // skaner maydonini avtomatik fokus
+    idleMinutes: 2,            // tanaffus chegarasi (daqiqa)
+    lang: 'auto',              // auto | ru | uz
+    hotkeys: true,             // Ctrl+Z — oxirgi skanni bekor qilish
+    autoLookup: true,          // ro'yxatda yo'q kodni WMS da qidirish
+    showImages: true,          // tovar rasmini ko'rsatish
+    loadShortageDetails: true, // kamomad tovarlar nomi va rasmini WMS dan yuklash
+    theme: 'dark',             // dark | light
+    animations: true,          // animatsiyalar
+    fontSize: 'normal',        // normal | large
+    compact: false,            // ixcham ko'rinish
+    historyLimit: 100,         // arxivda saqlanadigan reviziyalar soni
+    confirmReset: true         // yangi reviziya oldidan tasdiqlash
   };
   const SETTINGS_META = {
     sound: { type: 'bool' },
@@ -72,6 +76,9 @@
     hotkeys: { type: 'bool' },
     autoLookup: { type: 'bool' },
     showImages: { type: 'bool' },
+    loadShortageDetails: { type: 'bool' },
+    theme: { type: 'enum', values: ['dark', 'light'] },
+    animations: { type: 'bool' },
     fontSize: { type: 'enum', values: ['normal', 'large'] },
     compact: { type: 'bool' },
     historyLimit: { type: 'num', min: 20, max: 300 },
@@ -83,6 +90,12 @@
   let LANG_PREF = 'auto';
   let lastLocaleAt = 0;
   let IDLE_LIMIT_MS = 2 * 60 * 1000;
+  let settingsTab = 'all';
+  let settingsQuery = '';
+  let tgTokenVisible = false;
+  let tgBotCheckState = null; // null | { ok, text }
+  let reportFilterText = '';
+  let reportFilterSection = 'all';
 
   function getSettings() {
     let saved = {};
@@ -113,10 +126,10 @@
     const all = getSettings();
     all[key] = v;
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(all)); } catch (e) {}
+    if (key === 'tgToken') tgBotCheckState = null;
     applySettings();
   }
 
-  // Sozlamalarni ishlayotgan kodga qo'llash
   function applySettings() {
     S = getSettings();
     IDLE_LIMIT_MS = S.idleMinutes * 60 * 1000;
@@ -126,9 +139,14 @@
 
   function applyModalClasses() {
     const m = document.getElementById('uzum-inv-modal');
-    if (!m) return;
-    m.classList.toggle('uz-large', S.fontSize === 'large');
-    m.classList.toggle('uz-compact', !!S.compact);
+    if (m) {
+      m.classList.toggle('uz-large', S.fontSize === 'large');
+      m.classList.toggle('uz-compact', !!S.compact);
+      m.classList.toggle('uz-light', S.theme === 'light');
+      m.classList.toggle('uz-no-anim', !S.animations);
+    }
+    const b = document.getElementById('uzum-inv-btn');
+    if (b) b.classList.toggle('uz-light', S.theme === 'light');
   }
 
   // ---------------------------------------------------------------- i18n: RU
@@ -183,7 +201,7 @@
     scanTitle: pvz => `Сканирование · ${pvz}`,
     scanSub: 'Сначала отсканируйте ячейку, затем товары на ней.',
     reportTitle: pvz => `Итоги ревизии · ${pvz}`,
-    reportSub: 'Сводка по всем позициям и рекомендации.',
+    reportSub: 'Сводка по всем позициям, фото недостач и рекомендации.',
     unlTitle: 'Поиск товара',
     unlSub: 'Поиск товара по штрихкоду: есть ли он в WMS, в каких заказах и ячейках этого ПВЗ.',
     histTitle: 'Архив ревизий',
@@ -243,11 +261,14 @@
     statusBoth: 'Недостача и не на полке',
     notFoundShort: 'Не найден',
     btnXlsx: 'Скачать .xlsx',
+    btnSendTg: 'Отправить в бот',
+    btnSendingTg: 'Отправка…',
     btnSave: 'Завершить целиком',
+    btnSaving: 'Сохранение...',
     btnSaved: 'Сохранено ✓',
     btnBack: 'Вернуться к сканированию',
     alreadySaved: 'Эта ревизия уже сохранена. Для новой нажмите «Новая ревизия».',
-    savedOk: pvz => `✓ Ревизия ПВЗ ${pvz} сохранена в базу!\nАкт доступен во вкладке «История».`,
+    savedOk: pvz => `✓ Ревизия ПВЗ ${pvz} сохранена в базу!\nДанные доступны во вкладке «История».`,
     saveFail: '⚠️ Не удалось сохранить ревизию в базу браузера (нет места). Excel будет скачан.',
     confirmDelete: 'Удалить эту ревизию из базы?',
     histEmpty: 'В базе пока нет сохранённых ревизий. После проверки нажмите «Итоги ревизии» → «Завершить целиком».',
@@ -280,6 +301,11 @@
     tilePartner: 'Партнёрские',
     ofTotal: n => `из ${n}`,
     issuesPill: n => `проблем: ${n}`,
+    reportSearchPh: 'Фильтр по товару, PID, SKU или ячейке…',
+    reportAll: 'Все',
+    loadingPhotos: (a, b) => `Фото и названия: ${a} / ${b}`,
+    photosReady: 'Фото и названия загружены',
+    noProductTitle: 'Название не указано',
     bannerUnl: n => `Приёмка без заказа: ${n} поз. — открыть отдельную страницу →`,
     secShort: 'Недостачи',
     secMis: 'Заказы не на своей полке',
@@ -306,6 +332,18 @@
     searchNoRows: 'У этого товара нет выданных (DELIVERED) заказов на ПВЗ.',
     stockLbl: 'Остаток WMS',
     yes: 'Да',
+    no: 'Нет',
+    pvzPickBtn: 'Выбрать PVZ из списка',
+    pvzPickTitle: 'PVZ аккаунта (из WMS)',
+    pvzSearchPh: 'Поиск по названию или ключу',
+    pvzPickEmpty: 'Ничего не найдено',
+    pvzPickLoad: 'Загружаем список PVZ…',
+    pvzPickFail: 'Не удалось загрузить список PVZ. Обновите страницу (F5) и повторите.',
+    pvzPickBad: 'Этот PVZ не открывается в WMS. Выберите другой из списка.',
+    pvzSelected: 'PVZ выбран вручную из списка',
+    pvzVerified: 'PVZ подтверждён по списку WMS',
+    tgVersion: v => `Версия скрипта: v${v}`,
+    xVersion: 'Версия скрипта',
     vrdInOrder: 'Есть в списке заказов этого ПВЗ.',
     vrdNone: 'Не найден в WMS для этого ПВЗ.',
     thPhoto: 'Фото',
@@ -315,7 +353,6 @@
     msgWmsFailed: '⚠️ Ответ WMS не получен (сеть или токен). Отсканируйте код ещё раз — товар не помечен как чужой.',
     dlvRowsLbl: 'WMS: выданные заказы (DELIVERED)',
     accRowsLbl: 'WMS: приёмка (acceptance)',
-    no: 'Нет',
     thPid: 'Заказ (PID)',
     thMissing: 'Не хватает',
     thShelf: 'Полка по плану',
@@ -344,32 +381,60 @@
     recPO: 'Замечаний нет.',
     recWmsUnlisted: 'Проверить заказ в WMS, переложить в ячейку WMS или оформить как приёмку.',
     recWmsFull: 'Лишняя единица сверх плана — отложить и проверить заказ.',
+    gAll: 'Все',
     gScanner: 'Сканер',
     gWms: 'Поиск в WMS',
     gReport: 'Отчёт и Telegram',
-    gView: 'Вид',
-    gSystem: 'Система',
+    gView: 'Вид и тема',
+    gSystem: 'Система и данные',
+    setSearchPh: 'Поиск настройки…',
+    setNoMatch: 'Настройки по запросу не найдены.',
+    setRequired: 'Обязательно',
     setSound: 'Звуки сканера',
     setSoundD: 'Звуковые сигналы при каждом скане',
     setVolume: 'Громкость сигналов',
     setVolumeD: 'От 0 (тихо) до 100%',
+    setSoundTest: 'Проверка звуков',
+    setSoundTestD: 'Нажмите, чтобы услышать сигнал сканера',
+    sndOk: 'OK',
+    sndCell: 'Ячейка',
+    sndAcc: 'Приёмка',
+    sndRet: 'Возврат',
+    sndErr: 'Ошибка',
     setFocus: 'Автофокус сканера',
     setFocusD: 'Возвращать курсор в поле ввода после клика по странице',
     setHot: 'Горячие клавиши',
-    setHotD: 'Ctrl+Z — отменить последний скан',
+    setHotD: 'Ctrl+Z — отменить последний скан, Esc — закрыть окно',
     setLookup: 'Поиск неизвестных кодов в WMS',
     setLookupD: 'Код не из списка ищется в каталоге WMS и привязывается к заказу, если он там есть',
     setImages: 'Фото товаров',
-    setImagesD: 'Показывать фото и данные товара при сканировании',
+    setImagesD: 'Показывать фото и данные товара при сканировании и в отчёте',
+    setShortDetails: 'Фото и названия в недостачах',
+    setShortDetailsD: 'Автоматически подгружать название и фото недостающих товаров из WMS (sku/basic)',
     setTgTok: 'Telegram bot токен',
     setTgTokD: 'Обязателен. Начинается с 9289308469: — без него ревизию не начать',
+    setTgVerify: 'Проверить токен',
+    setTgVerifying: 'Проверка…',
+    setTgVerified: u => `Подключён бот @${u}`,
+    setTgChats: 'Загрузка данных из бота (Chat ID)',
+    setTgChatsD: 'Фиксированные ID чатов, чтобы скачать данные из бота',
+    setShow: 'Показать',
+    setHide: 'Скрыть',
     setAutoDl: 'Скачивать Excel автоматически',
-    setAutoDlD: 'После сохранения сразу скачивать акт .xlsx',
+    setAutoDlD: 'После сохранения сразу скачивать файл .xlsx на компьютер',
     setHistLimit: 'Хранить ревизий в архиве',
     setHistLimitD: 'От 20 до 300. Старые записи удаляются автоматически',
+    setHistUsage: 'Занято в браузере',
+    setHistUsageD: (cnt, lim, kb) => `Сохранено ${cnt} из ${lim} · ~${kb} КБ`,
     setLang: 'Язык интерфейса',
     setLangD: 'Авто — по языку сайта',
     langAuto: 'Авто',
+    setTheme: 'Тема оформления',
+    setThemeD: 'Тёмная для склада или светлая для яркого экрана',
+    themeDark: 'Тёмная',
+    themeLight: 'Светлая',
+    setAnim: 'Анимации интерфейса',
+    setAnimD: 'Плавные переходы, пульсация и подсветка сканов (выкл. для слабых ПК)',
     setFont: 'Размер шрифта',
     setFontD: 'Крупнее — удобнее на складе с плохим освещением',
     fontNormal: 'Обычный',
@@ -380,12 +445,25 @@
     setIdleD: 'Пауза дольше этого значения не учитывается в рабочем времени',
     setConfirm: 'Подтверждать сброс ревизии',
     setConfirmD: 'Спрашивать перед «Новая ревизия» и повторной загрузкой',
+    setShortcuts: 'Горячие клавиши',
+    setShortcutsD: 'Быстрое управление во время ревизии',
+    scEnter: 'Принять код / найти',
+    scUndo: 'Отменить последний скан',
+    scEsc: 'Закрыть фото или окно',
+    setExportCfg: 'Экспорт настроек',
+    setImportCfg: 'Импорт настроек',
+    setExportHist: 'Экспорт архива (JSON)',
+    setCfgExported: 'Настройки экспортированы ✓',
+    setCfgImported: 'Настройки импортированы ✓',
+    setCfgBad: 'Неверный файл настроек.',
+    setHistExported: 'Архив экспортирован ✓',
     setVersion: 'Версия',
     setVersionD: 'Текущая версия скрипта',
     setOn: 'Вкл',
     setOff: 'Выкл',
     setSaved: 'Сохранено ✓',
     setReset: 'Сбросить настройки',
+    setResetAsk: 'Сбросить все настройки к значениям по умолчанию? (Telegram-токен сохранится)',
     setResetOk: 'Настройки сброшены к значениям по умолчанию.',
     setClear: 'Очистить архив',
     setClearAsk: 'Удалить ВСЕ сохранённые ревизии из браузера?',
@@ -455,7 +533,7 @@
     xOkPartner: 'Партнёрских заказов (SX / RX) в ревизии нет.',
     xOkAcc: '✓ Товаров в приёмке без заказа не обнаружено.',
     xOkWms: '✓ Товаров, найденных в WMS вне списка заказов, нет.',
-    xHdrS1: ['№', 'Номер заказа (PID)', 'ID в WMS', 'Код (SKU / Место)', 'Не хватает', 'Полка по плану', 'Где найден', 'Клиент', 'Телефон'],
+    xHdrS1: ['№', 'Товар', 'Номер заказа (PID)', 'ID в WMS', 'Код (SKU / Место)', 'Не хватает', 'Полка по плану', 'Клиент', 'Телефон', 'Фото'],
     xHdrS2: ['№', 'Номер заказа (PID)', 'ID в WMS', 'Код (SKU / Место)', 'Кол-во', 'Полка по плану', 'Где лежит по факту', 'Клиент', 'Действие'],
     xHdrS3: ['№', 'Считанный код', 'ID заказа', 'Кол-во', 'Полка', 'Статус в WMS', '', '', 'Рекомендуемое действие'],
     xHdrS4: ['№', 'Считанный код', 'Товар', 'Кол-во', 'Где найден (полка)', 'Статус', '', '', 'Рекомендуемое действие'],
@@ -470,7 +548,10 @@
     xActWms: 'Проверить заказ в WMS и переложить в ячейку WMS',
     xActWmsFull: 'Лишняя единица сверх плана — отложить и проверить',
     xStatusRetShort: 'Завершён (отгрузка)',
-    xForeignStatus: 'Чужой ПВЗ / не числится'
+    xForeignStatus: 'Чужой ПВЗ / не числится',
+    toastSaved: 'Ревизия сохранена в базу ✓',
+    toastTgOk: (s, n) => `Telegram: отправлено ${s} / ${n}`,
+    toastCopied: 'Скопировано ✓'
   };
 
   // ---------------------------------------------------------------- i18n: UZ
@@ -525,7 +606,7 @@
     scanTitle: pvz => `Skanerlash · ${pvz}`,
     scanSub: 'Avval katakni skanerlang, so\'ng undagi mahsulotlarni.',
     reportTitle: pvz => `Inventarizatsiya natijalari · ${pvz}`,
-    reportSub: 'Barcha pozitsiyalar bo\'yicha xulosa va tavsiyalar.',
+    reportSub: 'Barcha pozitsiyalar, kamomad tovarlar surati va tavsiyalar.',
     unlTitle: 'Tovar qidirish',
     unlSub: 'Shtrixkod bo\'yicha tovarni qidiring: WMS da bor-yo\'qligi, qaysi buyurtma va katakda ekani.',
     histTitle: 'Inventarizatsiyalar arxivi',
@@ -585,11 +666,14 @@
     statusBoth: 'Kamomad va joyida emas',
     notFoundShort: 'Topilmadi',
     btnXlsx: 'Excel yuklab olish',
+    btnSendTg: 'Botga yuborish',
+    btnSendingTg: 'Yuborilmoqda…',
     btnSave: 'Butunlay yakunlash',
+    btnSaving: 'Saqlanmoqda...',
     btnSaved: 'Saqlangan ✓',
     btnBack: 'Skanerlashga qaytish',
     alreadySaved: 'Bu inventarizatsiya allaqachon saqlangan. Yangisi uchun «Yangi inventarizatsiya» tugmasini bosing.',
-    savedOk: pvz => `✓ ${pvz} inventarizatsiyasi bazaga saqlandi!\nAkt «Tarix» bo'limida mavjud.`,
+    savedOk: pvz => `✓ ${pvz} inventarizatsiyasi bazaga saqlandi!\nMa'lumotlar «Tarix» bo'limida mavjud.`,
     saveFail: '⚠️ Inventarizatsiyani brauzer bazasiga saqlab bo\'lmadi (joy yetarli emas). Excel yuklab olinadi.',
     confirmDelete: 'Bu inventarizatsiyani bazadan o\'chirasizmi?',
     histEmpty: 'Bazada hali saqlangan inventarizatsiyalar yo\'q. Tekshiruvdan keyin «Butunlay yakunlash» tugmasini bosing.',
@@ -622,6 +706,11 @@
     tilePartner: 'Hamkor',
     ofTotal: n => `${n} tadan`,
     issuesPill: n => `muammoli: ${n}`,
+    reportSearchPh: 'Tovar, PID, SKU yoki katak bo\'yicha filtr…',
+    reportAll: 'Barchasi',
+    loadingPhotos: (a, b) => `Rasm va nomlar: ${a} / ${b}`,
+    photosReady: 'Rasm va nomlar yuklandi',
+    noProductTitle: 'Nomi ko\'rsatilmagan',
     bannerUnl: n => `Buyurtmasiz qabul: ${n} poz. — alohida sahifani ochish →`,
     secShort: 'Kamomad',
     secMis: 'Noto\'g\'ri javondagi buyurtmalar',
@@ -648,6 +737,18 @@
     searchNoRows: 'Bu mahsulot bo\'yicha PVZ da berilgan (DELIVERED) buyurtmalar yo\'q.',
     stockLbl: 'WMS qoldig\'i',
     yes: 'Ha',
+    no: 'Yo\'q',
+    pvzPickBtn: "PVZ ni ro'yxatdan tanlash",
+    pvzPickTitle: "Hisobdagi PVZlar (WMS dan)",
+    pvzSearchPh: "Nomi yoki kalit bo'yicha qidirish",
+    pvzPickEmpty: "Hech narsa topilmadi",
+    pvzPickLoad: "PVZ ro'yxati yuklanmoqda…",
+    pvzPickFail: "PVZ ro'yxatini yuklab bo'lmadi. Sahifani yangilang (F5) va qayta urining.",
+    pvzPickBad: "Bu PVZ WMS da ochilmadi. Ro'yxatdan boshqasini tanlang.",
+    pvzSelected: "PVZ ro'yxatdan qo'lda tanlandi",
+    pvzVerified: "PVZ WMS ro'yxati bo'yicha tasdiqlandi",
+    tgVersion: v => `Skript versiyasi: v${v}`,
+    xVersion: "Skript versiyasi",
     vrdInOrder: "Bu PVZ buyurtmalar ro'yxatida bor.",
     vrdNone: "Bu PVZ uchun WMS da topilmadi.",
     thPhoto: 'Rasm',
@@ -657,7 +758,6 @@
     msgWmsFailed: '⚠️ WMS javobi olinmadi (tarmoq yoki token). Kodni qayta skanerlang — mahsulot begona deb belgilanmadi.',
     dlvRowsLbl: 'WMS: berilgan buyurtmalar (DELIVERED)',
     accRowsLbl: 'WMS: qabul (acceptance)',
-    no: 'Yo\'q',
     thPid: 'Buyurtma (PID)',
     thMissing: 'Yetishmaydi',
     thShelf: 'Reja bo\'yicha javon',
@@ -685,33 +785,61 @@
     recPB: 'Javonga qo\'ying va hamkor bilan kamomadni tekshiring.',
     recPO: 'Muammo yo\'q.',
     recWmsUnlisted: 'WMS da buyurtmani tekshiring, WMS katagiga qo\'ying yoki qabul sifatida rasmiylashtiring.',
-    recWmsFull: 'Reja dan ortiqcha birlik — ajratib qo\'ying va buyurtmani tekshiring.',
+    recWmsFull: 'Rejadan ortiqcha birlik — ajratib qo\'ying va buyurtmani tekshiring.',
+    gAll: 'Barchasi',
     gScanner: 'Skaner',
     gWms: 'WMS qidiruvi',
     gReport: 'Hisobot va Telegram',
-    gView: 'Ko\'rinish',
-    gSystem: 'Tizim',
+    gView: 'Ko\'rinish va tema',
+    gSystem: 'Tizim va ma\'lumotlar',
+    setSearchPh: 'Sozlamani qidirish…',
+    setNoMatch: 'Mos sozlama topilmadi.',
+    setRequired: 'Majburiy',
     setSound: 'Skaner ovozlari',
     setSoundD: 'Har bir skanerlashda ovozli signal',
     setVolume: 'Signal balandligi',
     setVolumeD: '0 (sokin) dan 100% gacha',
+    setSoundTest: 'Ovozlarni sinash',
+    setSoundTestD: 'Skaner signalini eshitish uchun bosing',
+    sndOk: 'OK',
+    sndCell: 'Katak',
+    sndAcc: 'Qabul',
+    sndRet: 'Qaytarish',
+    sndErr: 'Xato',
     setFocus: 'Skaner avtofokusi',
     setFocusD: 'Sahifani bosgandan keyin kursorni kiritish maydoniga qaytarish',
     setHot: 'Tezkor tugmalar',
-    setHotD: 'Ctrl+Z — oxirgi skanni bekor qilish',
+    setHotD: 'Ctrl+Z — oxirgi skanni bekor qilish, Esc — oynani yopish',
     setLookup: 'Noma\'lum kodlarni WMS da qidirish',
     setLookupD: 'Ro\'yxatda bo\'lmagan kod WMS katalogidan qidiriladi va buyurtmaga bog\'lanadi',
     setImages: 'Mahsulot rasmlari',
-    setImagesD: 'Skanerlashda mahsulot rasmi va ma\'lumotini ko\'rsatish',
+    setImagesD: 'Skanerlash va hisobotda mahsulot rasmi va ma\'lumotini ko\'rsatish',
+    setShortDetails: 'Kamomadda tovar nomi va rasmi',
+    setShortDetailsD: 'Yetishmagan tovarlarning nomi va fotosini WMS (sku/basic) dan avtomatik yuklash',
     setTgTok: 'Telegram bot tokeni',
     setTgTokD: 'Majburiy. 9289308469: bilan boshlanadi — bo\'lmasa revizani boshlab bo\'lmaydi',
+    setTgVerify: 'Tokenni tekshirish',
+    setTgVerifying: 'Tekshirilmoqda…',
+    setTgVerified: u => `Bot ulandi: @${u}`,
+    setTgChats: "Ma'lumotlarni botdan yuklab olish (Chat ID)",
+    setTgChatsD: "Ma'lumotlarni botdan yuklab olish uchun doimiy chat ID lar",
+    setShow: 'Ko\'rsatish',
+    setHide: 'Yashirish',
     setAutoDl: 'Excel ni avtomatik yuklash',
-    setAutoDlD: 'Saqlagandan keyin .xlsx aktni darhol yuklab olish',
+    setAutoDlD: 'Saqlagandan keyin .xlsx faylni darhol kompyuterga yuklab olish',
     setHistLimit: 'Arxivda saqlanadigan inventarizatsiyalar',
     setHistLimitD: '20 dan 300 gacha. Eski yozuvlar avtomatik o\'chadi',
+    setHistUsage: 'Brauzer xotirasi',
+    setHistUsageD: (cnt, lim, kb) => `Saqlangan: ${cnt} / ${lim} · ~${kb} KB`,
     setLang: 'Interfeys tili',
     setLangD: 'Avto — sayt tiliga qarab',
     langAuto: 'Avto',
+    setTheme: 'Dizayn temasi',
+    setThemeD: 'Ombor uchun qorong\'u yoki yorug\' ko\'rinish',
+    themeDark: 'Qorong\'u',
+    themeLight: 'Yorug\'',
+    setAnim: 'Interfeys animatsiyalari',
+    setAnimD: 'Silliq o\'tishlar va skan yorqinligi (zaif PK uchun o\'chiring)',
     setFont: 'Shrift o\'lchami',
     setFontD: 'Kattaroq — omborda yorug\'lik yomon bo\'lsa qulay',
     fontNormal: 'Oddiy',
@@ -722,12 +850,25 @@
     setIdleD: 'Bu vaqtdan uzoq pauza ish vaqtiga kiritilmaydi',
     setConfirm: 'Inventarizatsiyani tiklashni tasdiqlash',
     setConfirmD: '«Yangi inventarizatsiya» va qayta yuklashdan oldin so\'rash',
+    setShortcuts: 'Tezkor tugmalar',
+    setShortcutsD: 'Inventarizatsiya vaqtida tez boshqarish',
+    scEnter: 'Kodni qabul qilish / topish',
+    scUndo: 'Oxirgi skanni bekor qilish',
+    scEsc: 'Rasm yoki oynani yopish',
+    setExportCfg: 'Sozlamalar eksporti',
+    setImportCfg: 'Sozlamalar importi',
+    setExportHist: 'Arxiv eksporti (JSON)',
+    setCfgExported: 'Sozlamalar eksport qilindi ✓',
+    setCfgImported: 'Sozlamalar import qilindi ✓',
+    setCfgBad: 'Sozlamalar fayli noto\'g\'ri.',
+    setHistExported: 'Arxiv eksport qilindi ✓',
     setVersion: 'Versiya',
     setVersionD: 'Skriptning joriy versiyasi',
     setOn: 'Yoqilgan',
     setOff: 'O\'chirilgan',
     setSaved: 'Saqlandi ✓',
     setReset: 'Sozlamalarni tiklash',
+    setResetAsk: 'Barcha sozlamalar standart qiymatlarga qaytarilsinmi? (Telegram token saqlanadi)',
     setResetOk: 'Sozlamalar standart qiymatlarga qaytarildi.',
     setClear: 'Arxivni tozalash',
     setClearAsk: 'Brauzerdagi BARCHA saqlangan inventarizatsiyalar o\'chirilsinmi?',
@@ -797,7 +938,7 @@
     xOkPartner: 'Ushbu inventarizatsiyada hamkor buyurtmalari (SX / RX) yo\'q.',
     xOkAcc: '✓ Buyurtmasiz qabulda mahsulot topilmadi.',
     xOkWms: '✓ Ro\'yxatdan tashqari WMS mahsulotlari topilmadi.',
-    xHdrS1: ['№', 'Buyurtma raqami (PID)', 'WMS ID', 'Kod (SKU / Joy)', 'Yetishmaydi', 'Reja bo\'yicha javon', 'Qayerda topildi', 'Mijoz', 'Telefon'],
+    xHdrS1: ['№', 'Mahsulot', 'Buyurtma raqami (PID)', 'WMS ID', 'Kod (SKU / Joy)', 'Yetishmaydi', 'Reja bo\'yicha javon', 'Mijoz', 'Telefon', 'Rasm'],
     xHdrS2: ['№', 'Buyurtma raqami (PID)', 'WMS ID', 'Kod (SKU / Joy)', 'Miqdor', 'Reja bo\'yicha javon', 'Haqiqatda qayerda', 'Mijoz', 'Harakat'],
     xHdrS3: ['№', 'O\'qilgan kod', 'Buyurtma ID', 'Miqdor', 'Javon', 'WMS holati', '', '', 'Tavsiya etilgan harakat'],
     xHdrS4: ['№', 'O\'qilgan kod', 'Mahsulot', 'Miqdor', 'Qayerda topildi (javon)', 'Holat', '', '', 'Tavsiya etilgan harakat'],
@@ -810,9 +951,12 @@
     xActS4: 'Javondan oling! Qaytarish omboriga jo\'nating',
     xActS5: 'Qaytarish qutisiga ajratib qo\'ying',
     xActWms: 'WMS da buyurtmani tekshiring va WMS katagiga o\'tkazing',
-    xActWmsFull: 'Reja dan ortiqcha birlik — ajratib qo\'ying va tekshiring',
+    xActWmsFull: 'Rejadan ortiqcha birlik — ajratib qo\'ying va tekshiring',
     xStatusRetShort: 'Yakunlangan (jo\'natma)',
-    xForeignStatus: 'Boshqa PVZ / ro\'yxatda yo\'q'
+    xForeignStatus: 'Boshqa PVZ / ro\'yxatda yo\'q',
+    toastSaved: 'Inventarizatsiya bazaga saqlandi ✓',
+    toastTgOk: (s, n) => `Telegram: yuborildi ${s} / ${n}`,
+    toastCopied: 'Nusxa olindi ✓'
   };
 
   const I18N = { ru: I18N_RU, uz: I18N_UZ };
@@ -880,7 +1024,6 @@
     return 'ru';
   }
 
-  // Storage'ni har safar o'qimaslik uchun 30 sekundda bir marta yangilanadi
   function refreshLocale(force) {
     const now = Date.now();
     if (!force && now - lastLocaleAt < 30000) return;
@@ -938,13 +1081,11 @@
     return String(s).replace(/[\\/:*?"<>|]+/g, '_');
   }
 
-  // ms -> HH:MM:SS
   function fmtDur(ms) {
     const s = Math.floor(Math.max(0, ms || 0) / 1000);
     return `${pad2(Math.floor(s / 3600))}:${pad2(Math.floor((s % 3600) / 60))}:${pad2(s % 60)}`;
   }
 
-  // ms -> HH:MM
   function fmtClock(ms) {
     if (!ms) return '—';
     const d = new Date(ms);
@@ -971,7 +1112,6 @@
     return best;
   }
 
-  // Hamkor raqami bo'lsa, eng uzun (to'liq) variantni tanlaydi
   function pickPartnerPid(...vals) {
     let best = '';
     for (const v of vals) {
@@ -985,7 +1125,6 @@
     return String(o?.b2cOrderBarcode ?? o?.orderBarcode ?? '').trim();
   }
 
-  // PID yoki shtrixkod boshidagi SX / RX belgisi
   function partnerTagOf(...vals) {
     for (const v of vals) {
       const s = String(v == null ? '' : v).trim();
@@ -995,7 +1134,6 @@
     return '';
   }
 
-  // UZUM BANK buyurtmasi. SX/RX (hamkor) buyurtmalari bank hisoblanmaydi.
   function isBankOrder(o) {
     if (!o) return false;
     if (partnerTagOf(normPid(o), normBarcode(o))) return false;
@@ -1022,6 +1160,46 @@
 
   function isItemable(h) {
     return !!h && h.b2cOrderId != null && !isBankOrder(h);
+  }
+
+  // Har qanday item obyektidan rasm URL ini ajratib olish
+  function extractImageUrl(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const pick = v => {
+      if (!v) return '';
+      if (typeof v === 'string') {
+        const s = v.trim();
+        return /^https?:\/\//i.test(s) ? s : '';
+      }
+      if (typeof v === 'object') {
+        return pick(v.url) || pick(v.link) || pick(v.src) || pick(v.high) || pick(v.original) || pick(v.low) || '';
+      }
+      return '';
+    };
+    const keys = ['imageUrl', 'photoUrl', 'skuImageUrl', 'skuImage', 'photo', 'image', 'thumbnailUrl', 'thumbnail', 'previewImage', 'preview', 'productImage', 'img'];
+    for (const k of keys) {
+      const u = pick(obj[k]);
+      if (u) return u;
+    }
+    if (Array.isArray(obj.images) && obj.images.length) {
+      const u = pick(obj.images[0]);
+      if (u) return u;
+    }
+    if (Array.isArray(obj.photos) && obj.photos.length) {
+      const u = pick(obj.photos[0]);
+      if (u) return u;
+    }
+    return '';
+  }
+
+  function extractItemTitle(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const keys = ['title', 'name', 'skuTitle', 'productTitle', 'productName', 'fullName', 'itemName'];
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
   }
 
   const CELL_KEYS = ['cellBarcode', 'cellKey', 'cell', 'cellInfo', 'cellCode', 'cellNumber', 'cellName'];
@@ -1069,7 +1247,7 @@
   }
 
   function pidHtml(r) {
-    return `<b>${escHtml(r.pid || r.orderId)}</b>${kindBadgeHtml(r)}`;
+    return `<b class="uz-mono">${escHtml(r.pid || r.orderId)}</b>${kindBadgeHtml(r)}`;
   }
 
   function statusText(st) {
@@ -1088,6 +1266,64 @@
 
   function plainFound(list) {
     return list && list.length ? list.map(f => `${f.cell} (${f.qty})`).join(', ') : t('notFoundShort');
+  }
+
+  function isRealLookupBarcode(code) {
+    const s = String(code || '').trim();
+    if (!s || s.length < 5) return false;
+    if (/^10-\d{10}-\d+$/.test(s)) return false;
+    if (/^UZUM-BANK/i.test(s)) return false;
+    if (PARTNER_RE.test(s)) return false;
+    return true;
+  }
+
+  // ---------------------------------------------------------------- toast & lightbox
+  function showToast(msg, kind = 'info', ms = 3200) {
+    const m = $('uzum-inv-modal');
+    if (!m) return;
+    let stack = $('u-toasts');
+    if (!stack) {
+      stack = document.createElement('div');
+      stack.id = 'u-toasts';
+      stack.className = 'uz-toasts';
+      m.appendChild(stack);
+    }
+    const cls = { ok: 's-ok', bad: 's-bad', warn: 's-warn', info: 's-info', acc: 's-acc' }[kind] || 's-info';
+    const el = document.createElement('div');
+    el.className = `uz-toast ${cls}`;
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.classList.add('out');
+      setTimeout(() => el.remove(), 260);
+    }, ms);
+  }
+
+  function openLightbox(url, title, sub) {
+    if (!url) return;
+    const m = $('uzum-inv-modal');
+    if (!m) return;
+    let lb = $('u-lightbox');
+    if (!lb) {
+      lb = document.createElement('div');
+      lb.id = 'u-lightbox';
+      lb.className = 'uz-lb';
+      lb.innerHTML = `<div class="uz-lb-card"><button type="button" class="uz-x uz-lb-x" aria-label="Close">✕</button><img class="uz-lb-img" alt="" referrerpolicy="no-referrer"><div class="uz-lb-cap"><b id="u-lb-t"></b><small id="u-lb-s"></small></div></div>`;
+      lb.addEventListener('click', e => {
+        if (e.target === lb || e.target.closest('.uz-lb-x')) closeLightbox();
+      });
+      m.appendChild(lb);
+    }
+    const img = lb.querySelector('.uz-lb-img');
+    img.src = url;
+    $('u-lb-t').textContent = title || '';
+    $('u-lb-s').textContent = sub || '';
+    lb.style.display = 'flex';
+  }
+
+  function closeLightbox() {
+    const lb = $('u-lightbox');
+    if (lb) lb.style.display = 'none';
   }
 
   // ---------------------------------------------------------------- token
@@ -1216,7 +1452,7 @@
     return { 'accept': 'application/json', 'authorization': `Bearer ${token}` };
   }
 
-  // ---------------------------------------------------------------- PVZ va dpKey: avtomatik aniqlash
+  // ---------------------------------------------------------------- PVZ & dpKey detection
   function insideOurUi(el) {
     return !!(el.closest && (el.closest('#uzum-inv-modal') || el.closest('#uzum-inv-btn')));
   }
@@ -1245,7 +1481,6 @@
     return null;
   }
 
-  // PVZ nomi: sahifa sarlavhasi, keyin saqlangan ma'lumotlar. Topilmasa ''.
   function detectPvzName() {
     const dd = findPvzDropdown();
     if (dd) {
@@ -1272,7 +1507,6 @@
     return '';
   }
 
-  // "К выдаче N" sonini sahifadan o'qiydi (topilmasa null)
   function readIssueCountStrict() {
     const all = Array.from(document.querySelectorAll('*'));
     for (const el of all) {
@@ -1289,7 +1523,6 @@
     return c == null ? '—' : String(c);
   }
 
-  // dpKey nomzodlari: URL, so'nggi so'rovlar, resurslar, saqlangan ma'lumotlar, Pinia
   function collectDpKeyCandidates() {
     const out = [];
     const add = v => {
@@ -1322,7 +1555,6 @@
     return out.slice(0, 8);
   }
 
-  // dpKey WMS da tekshiriladi. Xato bo'lsa ok:false qaytadi, token/ruxsat xatosi tashlanadi.
   async function probeDpKey(dpKey) {
     const headers = authHeaders();
     let data;
@@ -1340,7 +1572,49 @@
     return { ok: true, total: Array.isArray(data) ? data.length : data.content.length, exact: false };
   }
 
-  // PVZ va dpKey ni avtomatik aniqlaydi. Natija state.activePvzName / state.dpKey da.
+  // ---------------------------------------------------------------- PVZ list (all-base)
+  function pvzKeyOf(o) {
+    const v = o && (o.dpKey ?? o.deliveryPointKey ?? o.key ?? o.id ?? o.code);
+    return v == null ? '' : String(v).trim();
+  }
+
+  function pvzNameOf(o) {
+    const v = o && (o.name ?? o.deliveryPointName ?? o.title ?? o.shortName ?? o.displayName);
+    return v == null ? '' : String(v).trim();
+  }
+
+  function normPvzName(s) {
+    return String(s || '').toUpperCase().replace(/[^A-Z0-9А-ЯЁ]/g, '');
+  }
+
+  const PVZ_LIST_TTL = 5 * 60 * 1000;
+
+  async function fetchPvzList(force = false) {
+    if (!force && state.pvzList && Date.now() - state.pvzListAt < PVZ_LIST_TTL) return state.pvzList;
+    const headers = authHeaders();
+    const out = [];
+    for (let page = 0; page < 20; page++) {
+      const data = await fetchJson(`${API_ALL_BASE}?size=100&page=${page}`, headers, 15000, 1);
+      const arr = Array.isArray(data) ? data : ((data && (data.content || data.items || data.data)) || []);
+      arr.forEach(o => {
+        const k = pvzKeyOf(o);
+        if (k) out.push({ dpKey: k, name: pvzNameOf(o) });
+      });
+      const last = Array.isArray(data) ? arr.length < 100 : ((data && data.last === true) || arr.length < 100);
+      if (last || arr.length === 0) break;
+    }
+    const seen = new Set();
+    const list = [];
+    out.forEach(x => {
+      if (seen.has(x.dpKey)) return;
+      seen.add(x.dpKey);
+      list.push(x);
+    });
+    state.pvzList = list;
+    state.pvzListAt = Date.now();
+    return list;
+  }
+
   async function runAutoDetect() {
     if (state.detecting) return false;
     state.detecting = true;
@@ -1353,29 +1627,132 @@
     try {
       pvz = detectPvzName();
       if (!pvz) errText = t('pvzNotFound');
+      let list = [];
+      try {
+        list = await fetchPvzList(true);
+      } catch (e) {
+        if (e && e.isAccessError) throw e;
+        list = [];
+      }
       const pageCount = readIssueCountStrict();
-      for (const k of collectDpKeyCandidates()) {
-        const r = await probeDpKey(k);
-        if (!r.ok) continue;
-        const score = r.exact && pageCount != null && r.total === pageCount ? 3 : (r.total || 0) > 0 ? 2 : 1;
-        if (!best || score > best.score) best = { key: k, score, total: r.total };
-        if (score === 3) break;
+      const byName = pvz ? list.find(p => normPvzName(p.name) === normPvzName(pvz)) : null;
+      if (byName && (await probeDpKey(byName.dpKey)).ok) {
+        best = { key: byName.dpKey, name: byName.name || pvz, source: 'list' };
+      }
+      if (!best) {
+        const cands = collectDpKeyCandidates().filter(k => !list.length || list.some(p => p.dpKey === k));
+        let top = null;
+        for (const k of cands) {
+          const r = await probeDpKey(k);
+          if (!r.ok) continue;
+          const score = r.exact && pageCount != null && r.total === pageCount ? 3 : (r.total || 0) > 0 ? 2 : 1;
+          if (!top || score > top.score) top = { key: k, score };
+          if (score === 3) break;
+        }
+        if (top) {
+          const entry = list.find(p => p.dpKey === top.key);
+          best = { key: top.key, name: (entry && entry.name) || pvz, source: entry ? 'list' : 'auto' };
+        }
       }
       if (!best) errText = [errText, t('dpNotFound')].filter(Boolean).join('\n');
     } catch (e) {
       errText = (e && e.message) || t('dpNotFound');
     }
-    state.activePvzName = pvz;
+    state.activePvzName = best ? (best.name || pvz || 'PVZ ' + best.key) : pvz;
     state.dpKey = best ? best.key : '';
+    state.pvzSource = best ? best.source : '';
     state.detecting = false;
-    state.detectStatus = pvz && best ? 'ok' : 'fail';
-    state.detectError = state.detectStatus === 'fail' ? errText : '';
+    state.detectStatus = best ? 'ok' : 'fail';
+    state.detectError = best ? '' : errText;
+    updateSidePvz();
     renderSetup();
-    return state.detectStatus === 'ok';
+    if (!best) openPvzPicker();
+    return !!best;
   }
 
-  // ---------------------------------------------------------------- ish vaqti
-  // Faol vaqt: tanaffus IDLE_LIMIT_MS dan uzoq bo'lsa, faqat chegara hisobga olinadi
+  async function selectPvzManually(item) {
+    if (!item || !item.dpKey) return false;
+    state.detectStatus = 'busy';
+    state.detectError = '';
+    renderSetup();
+    let r = { ok: false };
+    try {
+      r = await probeDpKey(item.dpKey);
+    } catch (e) {
+      r = { ok: false };
+    }
+    if (!r.ok) {
+      state.detectStatus = 'fail';
+      state.detectError = t('pvzPickBad');
+      renderSetup();
+      return false;
+    }
+    state.dpKey = item.dpKey;
+    state.activePvzName = item.name || 'PVZ ' + item.dpKey;
+    state.pvzSource = 'manual';
+    state.detectStatus = 'ok';
+    state.detectError = '';
+    closePvzPicker();
+    updateSidePvz();
+    renderSetup();
+    showToast(`${state.activePvzName} (${state.dpKey})`, 'ok');
+    return true;
+  }
+
+  function openPvzPicker() {
+    const p = $('u-pvz-picker');
+    if (!p) return;
+    p.style.display = '';
+    loadPvzListForPicker();
+  }
+
+  function closePvzPicker() {
+    const p = $('u-pvz-picker');
+    if (p) p.style.display = 'none';
+  }
+
+  function togglePvzPicker() {
+    const p = $('u-pvz-picker');
+    if (!p) return;
+    if (p.style.display === 'none') openPvzPicker();
+    else closePvzPicker();
+  }
+
+  async function loadPvzListForPicker() {
+    const box = $('u-picker-list');
+    if (!box) return;
+    if (!state.pvzList) {
+      box.innerHTML = `<div class="uz-none"><span class="uz-spin"></span> ${escHtml(t('pvzPickLoad'))}</div>`;
+      try {
+        await fetchPvzList();
+      } catch (e) {
+        box.innerHTML = `<div class="uz-empty">${escHtml(t('pvzPickFail'))}</div>`;
+        return;
+      }
+    }
+    renderPvzPicker($('u-picker-q') ? $('u-picker-q').value : '');
+  }
+
+  function renderPvzPicker(q) {
+    const box = $('u-picker-list');
+    if (!box || !state.pvzList) return;
+    const needle = String(q || '').trim().toLowerCase();
+    const items = state.pvzList
+      .filter(p => !needle || String(p.name || '').toLowerCase().includes(needle) || p.dpKey.toLowerCase().includes(needle))
+      .slice(0, 100);
+    if (!items.length) {
+      box.innerHTML = `<div class="uz-empty">${escHtml(t('pvzPickEmpty'))}</div>`;
+      return;
+    }
+    box.innerHTML = items.map((p, i) =>
+      `<button type="button" class="uz-pvzitem${p.dpKey === state.dpKey ? ' on' : ''}" data-i="${i}"><b>${escHtml(p.name || t('noName'))}</b><small>${escHtml(p.dpKey)}</small></button>`
+    ).join('');
+    box.querySelectorAll('.uz-pvzitem').forEach(btn => {
+      btn.onclick = () => selectPvzManually(items[Number(btn.getAttribute('data-i'))]);
+    });
+  }
+
+  // ---------------------------------------------------------------- work timing
   const timing = { startedAt: 0, endedAt: 0, activeMs: 0, lastActivityAt: 0, running: false };
 
   function resetTiming() {
@@ -1425,8 +1802,8 @@
 
   // ---------------------------------------------------------------- sound
   let audioCtx = null;
-  function beep(freq = 800, duration = 0.08, type = 'sine') {
-    if (!S.sound || S.volume <= 0) return;
+  function beep(freq = 800, duration = 0.08, type = 'sine', forcePlay = false) {
+    if ((!S.sound && !forcePlay) || S.volume <= 0) return;
     try {
       if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       if (audioCtx.state === 'suspended') audioCtx.resume();
@@ -1445,13 +1822,13 @@
     } catch (e) {}
   }
 
-  const soundOk = () => beep(1046, 0.07);
-  const soundCell = () => { beep(587, 0.08); setTimeout(() => beep(880, 0.08), 90); };
-  const soundDuplicate = () => { beep(880, 0.05); setTimeout(() => beep(880, 0.05), 80); };
-  const soundAcceptance = () => { beep(659, 0.08); setTimeout(() => beep(659, 0.08), 100); };
-  const soundReturn = () => { beep(440, 0.12); setTimeout(() => beep(349, 0.15), 130); };
-  const soundSurplus = () => beep(220, 0.25, 'sawtooth');
-  const soundWms = () => { beep(740, 0.08); setTimeout(() => beep(988, 0.1), 90); };
+  const soundOk = (f = false) => beep(1046, 0.07, 'sine', f);
+  const soundCell = (f = false) => { beep(587, 0.08, 'sine', f); setTimeout(() => beep(880, 0.08, 'sine', f), 90); };
+  const soundDuplicate = (f = false) => { beep(880, 0.05, 'sine', f); setTimeout(() => beep(880, 0.05, 'sine', f), 80); };
+  const soundAcceptance = (f = false) => { beep(659, 0.08, 'sine', f); setTimeout(() => beep(659, 0.08, 'sine', f), 100); };
+  const soundReturn = (f = false) => { beep(440, 0.12, 'sine', f); setTimeout(() => beep(349, 0.15, 'sine', f), 130); };
+  const soundSurplus = (f = false) => beep(220, 0.25, 'sawtooth', f);
+  const soundWms = (f = false) => { beep(740, 0.08, 'sine', f); setTimeout(() => beep(988, 0.1, 'sine', f), 90); };
   const soundSuccess = () => {
     beep(523, 0.08);
     setTimeout(() => beep(659, 0.08), 90);
@@ -1463,7 +1840,7 @@
   const state = {
     activePvzName: '',
     dpKey: '',
-    detectStatus: 'idle',      // idle | busy | ok | fail
+    detectStatus: 'idle',
     detectError: '',
     detecting: false,
     loading: false,
@@ -1476,13 +1853,17 @@
     factGlobal: {},
     planCellUnits: {},
     factCellUnits: {},
-    acceptanceScans: {},       // cell -> code -> {orderId, statusText, count}
-    returnScans: {},           // cell -> code -> {orderId, statusText, count}
-    foreignScans: {},          // cell -> code -> qty
-    wmsScans: {},              // cell -> code -> {count, rows, product, inList}
-    productByCode: {},         // code -> product (WMS sku/basic)
-    deliveredIndex: null,      // { sku: skuId -> rows, cargo: cargoPlaceBarcode -> row }
-    acceptanceIndex: null,     // { sku, cargo } — search/acceptance
+    acceptanceScans: {},
+    returnScans: {},
+    foreignScans: {},
+    wmsScans: {},
+    productByCode: {},
+    skuMissingCache: new Set(),
+    pvzList: null,
+    pvzListAt: 0,
+    pvzSource: '',
+    deliveredIndex: null,
+    acceptanceIndex: null,
     deliveredAt: 0,
     deliveredLoading: null,
     scannedHistory: [],
@@ -1491,7 +1872,8 @@
     screen: 'start',
     workScreen: 'start',
     lastReport: null,
-    savedInSession: false
+    savedInSession: false,
+    enriching: false
   };
 
   function resetInventoryState() {
@@ -1509,6 +1891,7 @@
     state.foreignScans = {};
     state.wmsScans = {};
     state.productByCode = {};
+    state.skuMissingCache = new Set();
     state.deliveredIndex = null;
     state.deliveredAt = 0;
     state.deliveredFailAt = 0;
@@ -1520,11 +1903,10 @@
     state.activeCell = null;
     state.lastReport = null;
     state.savedInSession = false;
+    state.enriching = false;
   }
 
-  // ---------------------------------------------------------------- WMS: qabul va yetkazish qatorlari
-  // Asosiy manbalar: search/delivered (buyurtmalar) va search/acceptance (qabul).
-  // Taxminiy shipments endpoint'lari faqat WMS da hech qanday yozuvi yo'q kodlar uchun qo'shimcha tekshiruv.
+  // ---------------------------------------------------------------- WMS lookups
   async function deepLookupShipmentStatus(code) {
     const cleanKey = 'deep:' + String(code).trim();
     if (state.lookupCache.has(cleanKey)) return state.lookupCache.get(cleanKey);
@@ -1560,7 +1942,6 @@
     return result;
   }
 
-  // Shtrixkod -> tovar (nomi, SKU ID, rasm, narx, qoldiq). 404 bo'lsa null.
   async function fetchSkuBasic(code) {
     const data = await fetchJson(`${API_SKU}?barcode=${encodeURIComponent(code)}`, authHeaders(), 8000, 0);
     const p = Array.isArray(data) ? data[0] : data;
@@ -1571,15 +1952,13 @@
       title: p.title || p.fullName || '',
       fullName: p.fullName || '',
       description: p.description || '',
-      imageUrl: p.imageUrl || '',
+      imageUrl: extractImageUrl(p),
       sellPrice: p.sellPrice,
       qtyAvailable: p.quantityAvailable,
       barcode: code
     };
   }
 
-  // Tovar bo'yicha WMS qidiruv. Sahifa shunday so'rov yuboradi: POST, tanasi {barcode, dpKey}.
-  // baseUrl: API_DELIVERED (shu PVZ dagi yetkazilgan qatorlar) yoki API_ACCEPTANCE (qabul qatorlari).
   async function searchWmsRows(baseUrl, code) {
     if (!state.dpKey) throw new Error('dpKey aniqlanmagan');
     const hdr = Object.assign({}, authHeaders(), { 'content-type': 'application/json' });
@@ -1595,9 +1974,6 @@
     return String(e.message || e) + body;
   }
 
-  // Kod bo'yicha WMS: shu PVZ dagi yetkazilgan (delivered) va qabuldagi (acceptance) qatorlar.
-  // { failed: true, reasons } — so'rov xato bergan va hech narsa topilmagan.
-  // Bo'sh natija (xatosiz) — tovar WMS da yo'q, ya'ni chet tovar bo'lishi mumkin.
   async function lookupWms(code) {
     const key = 'wms:' + code;
     const cached = state.lookupCache.get(key);
@@ -1637,8 +2013,6 @@
     return (p && p.title) || '';
   }
 
-  // Yetkazilgan qatorlar ichidan hali to'lmagan (reja bor) buyurtmani tanlaydi.
-  // Avval joriy katak mos keladigan buyurtma tanlanadi.
   function pickOrderFromRows(rows, cell) {
     const nc = normCell(cell);
     let fallback = null;
@@ -1654,12 +2028,107 @@
     return fallback;
   }
 
+  // Kamomad buyurtmalari uchun WMS dan nom va rasm yuklash (kesh + parallel 5 oqim)
+  let enrichRunId = 0;
+  async function enrichShortageProducts(report, opts = {}) {
+    if (!report || !Array.isArray(report.pureShortages) || !report.pureShortages.length) return;
+    if (!S.loadShortageDetails && !opts.force) return;
+    if (!findTokenAnywhere()) return;
+
+    const myRun = ++enrichRunId;
+    const toFetch = [];
+    const seenSku = new Set();
+
+    report.pureShortages.forEach(s => {
+      const items = Array.isArray(s.items) ? s.items : [];
+      items.forEach(it => {
+        if (!it.sku || !isRealLookupBarcode(it.sku)) return;
+        const cached = state.productByCode[it.sku];
+        if (cached) {
+          if (!it.title && cached.title) it.title = cached.title;
+          if (!it.imageUrl && cached.imageUrl) it.imageUrl = cached.imageUrl;
+          return;
+        }
+        if ((!it.title || !it.imageUrl) && !state.skuMissingCache.has(it.sku) && !seenSku.has(it.sku)) {
+          seenSku.add(it.sku);
+          toFetch.push(it.sku);
+        }
+      });
+      syncShortageSummary(s);
+    });
+
+    if (opts.onRow) report.pureShortages.forEach((s, idx) => opts.onRow(s, idx));
+    if (!toFetch.length) {
+      if (opts.onStatus) opts.onStatus(toFetch.length, toFetch.length, true);
+      return;
+    }
+
+    state.enriching = true;
+    let done = 0;
+    const total = toFetch.length;
+    if (opts.onStatus) opts.onStatus(0, total, false);
+
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < total) {
+        if (opts.liveOnly && myRun !== enrichRunId) return;
+        const sku = toFetch[cursor++];
+        let p = null;
+        try { p = await fetchSkuBasic(sku); } catch (e) { p = null; }
+        if (p) {
+          state.productByCode[sku] = p;
+        } else {
+          state.skuMissingCache.add(sku);
+        }
+        done++;
+        report.pureShortages.forEach((s, idx) => {
+          let changed = false;
+          const items = Array.isArray(s.items) ? s.items : [];
+          items.forEach(it => {
+            if (it.sku !== sku || !p) return;
+            if (!it.title && p.title) { it.title = p.title; changed = true; }
+            if (!it.imageUrl && p.imageUrl) { it.imageUrl = p.imageUrl; changed = true; }
+          });
+          // ordersMap ni ham yangilaymiz
+          const ord = state.ordersMap[s.orderId];
+          if (ord && Array.isArray(ord.itemSkus) && p) {
+            ord.itemSkus.forEach(it => {
+              if (it.sku !== sku) return;
+              if (!it.title && p.title) it.title = p.title;
+              if (!it.imageUrl && p.imageUrl) it.imageUrl = p.imageUrl;
+            });
+          }
+          if (changed) {
+            syncShortageSummary(s);
+            if (opts.onRow && (!opts.liveOnly || myRun === enrichRunId)) opts.onRow(s, idx);
+          }
+        });
+        if (opts.onStatus && (!opts.liveOnly || myRun === enrichRunId)) opts.onStatus(done, total, done >= total);
+      }
+    };
+
+    await Promise.all([worker(), worker(), worker(), worker(), worker()]);
+    if (myRun === enrichRunId) state.enriching = false;
+  }
+
+  function syncShortageSummary(s) {
+    const items = Array.isArray(s.items) ? s.items : [];
+    const titles = [];
+    const seenT = new Set();
+    let img = s.imageUrl || '';
+    items.forEach(it => {
+      if (it.title && !seenT.has(it.title)) { seenT.add(it.title); titles.push(it.title); }
+      if (!img && it.imageUrl) img = it.imageUrl;
+    });
+    if (titles.length) s.title = titles.join(' / ');
+    if (img) s.imageUrl = img;
+  }
+
   // ---------------------------------------------------------------- load data
   async function loadInventoryData(dpKey, onProgress) {
     onProgress(t('loadAuth'));
     authHeaders();
 
-    // 1) Buyurtmalar ro'yxati (UZUM BANK va SX/RX ham shu yerda)
     let page = 0;
     const size = 100;
     const orderHeaders = [];
@@ -1692,7 +2161,6 @@
     orderHeaders.forEach(h => { headerMap[normOrderId(h)] = h; });
     const orderIds = orderHeaders.map(h => normOrderId(h));
 
-    // 2) Mahsulot tarkibi faqat oddiy buyurtmalar uchun
     const itemIds = orderIds.filter(id => isItemable(headerMap[id]));
     const chunkSize = 25;
     const itemsMap = {};
@@ -1714,7 +2182,6 @@
       }
     }
 
-    // 3) Har bir buyurtmani yig'ish
     orderIds.forEach(orderIdStr => {
       const header = headerMap[orderIdStr] || {};
       const withItems = itemsMap[orderIdStr] || {};
@@ -1730,7 +2197,6 @@
       const customer = header.customer || withItems.customer || {};
       const kinfo = detectKind(header, withItems, pidStr, barcodeStr);
 
-      // Skaner o'qishi mumkin bo'lgan barcha variantlar
       const uniq = new Set();
       uniq.add(orderIdStr);
       if (!isBank) {
@@ -1774,16 +2240,33 @@
         itemsQty += qty;
         cells[cell] = (cells[cell] || 0) + qty;
         const sku = String(it.skuBarcode || it.barcode || '').trim();
+        const itemTitle = extractItemTitle(it);
+        const itemImg = extractImageUrl(it);
         if (sku) {
           skuCodes.add(sku);
-          itemSkus.push({ sku, qty, title: it.title || it.name || '' });
+          itemSkus.push({ sku, qty, title: itemTitle, imageUrl: itemImg });
+          if (itemTitle || itemImg) {
+            const prev = state.productByCode[sku] || {};
+            state.productByCode[sku] = {
+              id: prev.id || String(it.skuId ?? sku),
+              productId: prev.productId || it.productId,
+              title: prev.title || itemTitle,
+              fullName: prev.fullName || itemTitle,
+              description: prev.description || '',
+              imageUrl: prev.imageUrl || itemImg,
+              sellPrice: prev.sellPrice ?? it.sellPrice ?? it.price,
+              qtyAvailable: prev.qtyAvailable,
+              barcode: sku
+            };
+          }
+        } else if (itemTitle || itemImg) {
+          itemSkus.push({ sku: '', qty, title: itemTitle, imageUrl: itemImg });
         }
         if (it.barcode) skuCodes.add(String(it.barcode).trim());
         if (it.sellerBarcode) skuCodes.add(String(it.sellerBarcode).trim());
         if (Array.isArray(it.barcodes)) it.barcodes.forEach(b => b && skuCodes.add(String(b).trim()));
       });
 
-      // UZUM BANK yoki items bo'sh: reja 1 dona, katak buyurtma darajasidan
       if (itemsQty === 0) itemsQty = 1;
       if (Object.keys(cells).length === 0) cells[extractCell(header, withItems)] = itemsQty;
 
@@ -1860,7 +2343,6 @@
     return k || code;
   }
 
-  // SX / RX kodlari katak sifatida tanilmaydi
   function looksLikeCell(code) {
     if (Object.keys(state.planCellUnits).some(c => normCell(c) === normCell(code))) return true;
     if (state.codeToOrderId[code] || state.skuIndex[code]) return false;
@@ -1884,18 +2366,17 @@
       state.activeCell = canonicalCell(code);
       if (!state.factCellUnits[state.activeCell]) state.factCellUnits[state.activeCell] = {};
       soundCell();
-      updateScannerUI(code, 'CELL', t('hintScanItems'), null);
+      updateScannerUI(code, 'CELL', t('hintScanItems'), null, true);
       return;
     }
 
     const cell = state.activeCell;
     if (!cell) {
       soundSurplus();
-      updateScannerUI(code, 'INFO', t('msgNeedCell'), null);
+      updateScannerUI(code, 'INFO', t('msgNeedCell'), null, true);
       return;
     }
 
-    // 1) Ro'yxatdagi buyurtma (mahalliy)
     const resolved = resolveBarcode(code, cell);
     if (resolved) {
       const { orderId, viaSku, full } = resolved;
@@ -1903,7 +2384,7 @@
       const alreadyFull = full || (state.factGlobal[orderId] || 0) >= order.planQty;
       if ((!viaSku && order.scannedCodes.has(code)) || alreadyFull) {
         soundDuplicate();
-        updateScannerUI(code, 'INFO', t('msgAlreadyFull', order.pid || orderId), null);
+        updateScannerUI(code, 'INFO', t('msgAlreadyFull', order.pid || orderId), state.productByCode[code] || null, true);
         return;
       }
       if (!state.factCellUnits[cell]) state.factCellUnits[cell] = {};
@@ -1913,23 +2394,22 @@
       state.totalScannedUnits++;
       state.scannedHistory.push({ cell, code, type: 'ORDER', orderId });
       soundOk();
-      updateScannerUI(code, 'OK', t('msgAccepted', order.pid || orderId, order.customer?.firstName || ''), state.productByCode[code] || null);
+      const prod = state.productByCode[code] || (order.itemSkus && order.itemSkus[0] && order.itemSkus[0].sku ? state.productByCode[order.itemSkus[0].sku] : null);
+      updateScannerUI(code, 'OK', t('msgAccepted', order.pid || orderId, order.customer?.firstName || ''), prod || null, true);
       return;
     }
 
-    updateScannerUI(code, 'SEARCH', t('msgSearching'), null);
+    updateScannerUI(code, 'SEARCH', t('msgSearching'), null, false);
 
-    // 2) WMS: shu PVZ dagi yetkazilgan va qabuldagi yozuvlar
     const info = S.autoLookup ? await lookupWms(code) : null;
 
     if (info && info.failed) {
       soundDuplicate();
       console.warn('[uzum-inv] WMS xato', code, info.reasons);
-      updateScannerUI(code, 'INFO', t('msgWmsFailed') + ' ' + (info.reasons || []).join(' | '), null);
+      updateScannerUI(code, 'INFO', t('msgWmsFailed') + ' ' + (info.reasons || []).join(' | '), null, true);
       return;
     }
 
-    // 2a) Yetkazilgan (delivered) yozuv bor — bu tovar shu PVZ ga tegishli, "chet" emas
     if (info && info.delivered.length) {
       const oid = pickOrderFromRows(info.delivered, cell);
       if (oid) {
@@ -1940,18 +2420,17 @@
         state.totalScannedUnits++;
         state.scannedHistory.push({ cell, code, type: 'ORDER', orderId: oid, viaWms: true });
         soundOk();
-        updateScannerUI(code, 'OK', t('msgWmsMatched', order.pid || oid, (info.product && info.product.title) || ''), info.product || null);
+        updateScannerUI(code, 'OK', t('msgWmsMatched', order.pid || oid, (info.product && info.product.title) || ''), info.product || null, true);
         return;
       }
     }
 
-    // 2b) Qabul (acceptance) yozuvi bor — buyurtmasiz qabul sahifasiga
     if (info && info.accepted.length) {
       if (!state.acceptanceScans[cell]) state.acceptanceScans[cell] = {};
       const prev = state.acceptanceScans[cell][code];
       if (info.byCargo && prev) {
         soundDuplicate();
-        updateScannerUI(code, 'INFO', t('msgAcceptanceDup'), info.product || null);
+        updateScannerUI(code, 'INFO', t('msgAcceptanceDup'), info.product || null, true);
         return;
       }
       const row = info.accepted[0];
@@ -1963,11 +2442,10 @@
       state.totalScannedUnits++;
       state.scannedHistory.push({ cell, code, type: 'ACCEPTANCE' });
       soundAcceptance();
-      updateScannerUI(code, 'ACCEPTANCE', t('msgAcceptanceHint'), info.product || null);
+      updateScannerUI(code, 'ACCEPTANCE', t('msgAcceptanceHint'), info.product || null, true);
       return;
     }
 
-    // 2c) Yetkazilgan, lekin buyurtmasi PVZ ro'yxatida yo'q: WMS sahifasi (qabul emas)
     if (info && info.delivered.length) {
       const inList = info.delivered.some(r => state.ordersMap[String(r.b2cOrderId)]);
       if (!state.wmsScans[cell]) state.wmsScans[cell] = {};
@@ -1977,24 +2455,23 @@
       state.totalScannedUnits++;
       state.scannedHistory.push({ cell, code, type: 'WMS' });
       soundWms();
-      updateScannerUI(code, 'WMS', inList ? t('msgWmsFull') : t('msgWmsUnlisted'), info.product || null);
+      updateScannerUI(code, 'WMS', inList ? t('msgWmsFull') : t('msgWmsUnlisted'), info.product || null, true);
       return;
     }
 
-    // 3) WMS da hech qanday yozuv yo'q: qaytarish holatini tekshirish, so'ng chet tovar
     const deep = S.autoLookup ? await deepLookupShipmentStatus(code) : null;
     if (deep && deep.type === 'RETURN') {
       if (!state.returnScans[cell]) state.returnScans[cell] = {};
       if (state.returnScans[cell][code]) {
         soundDuplicate();
-        updateScannerUI(code, 'INFO', t('msgReturnDup'), null);
+        updateScannerUI(code, 'INFO', t('msgReturnDup'), null, true);
         return;
       }
       state.returnScans[cell][code] = { orderId: deep.orderId, statusText: deep.statusText, count: 1 };
       state.totalScannedUnits++;
       state.scannedHistory.push({ cell, code, type: 'RETURN' });
       soundReturn();
-      updateScannerUI(code, 'RETURN', t('msgReturnHint'), (info && info.product) || null);
+      updateScannerUI(code, 'RETURN', t('msgReturnHint'), (info && info.product) || null, true);
       return;
     }
 
@@ -2003,12 +2480,12 @@
     state.totalScannedUnits++;
     state.scannedHistory.push({ cell, code, type: 'FOREIGN' });
     soundSurplus();
-    updateScannerUI(code, 'FOREIGN', info && info.product ? t('msgForeignKnown') : t('msgForeignHint'), (info && info.product) || null);
+    updateScannerUI(code, 'FOREIGN', info && info.product ? t('msgForeignKnown') : t('msgForeignHint'), (info && info.product) || null, true);
   }
 
   function undoLastScan() {
     if (state.scannedHistory.length === 0) {
-      updateScannerUI(null, 'INFO', t('msgNothingToUndo'), null);
+      updateScannerUI(null, 'INFO', t('msgNothingToUndo'), null, true);
       return;
     }
     const last = state.scannedHistory.pop();
@@ -2044,7 +2521,7 @@
         if (w.count <= 0) delete state.wmsScans[last.cell][last.code];
       }
     }
-    updateScannerUI(null, 'INFO', t('msgUndone', last.code), null);
+    updateScannerUI(null, 'INFO', t('msgUndone', last.code), null, false);
   }
 
   // ---------------------------------------------------------------- report
@@ -2064,7 +2541,7 @@
       totalShortageUnits: 0, totalMismatchUnits: 0, totalAcceptanceUnits: 0,
       totalReturnUnits: 0, totalSurplusUnits: 0, totalPartnerUnits: 0, totalWmsUnits: 0
     };
-    const skuOf = order => (order.itemSkus.length ? order.itemSkus[0].sku : `10-${order.orderId.padStart(10, '0')}-1`);
+    const skuOf = order => (order.itemSkus.length && order.itemSkus[0].sku ? order.itemSkus[0].sku : `10-${order.orderId.padStart(10, '0')}-1`);
 
     Object.entries(state.ordersMap).forEach(([orderId, order]) => {
       const fact = state.factGlobal[orderId] || 0;
@@ -2096,8 +2573,25 @@
         return;
       }
       if (short > 0) {
+        const items = (order.itemSkus || []).slice(0, 6).map(it => {
+          const cached = it.sku ? state.productByCode[it.sku] : null;
+          return {
+            sku: it.sku || '',
+            qty: it.qty || 1,
+            title: it.title || (cached && cached.title) || '',
+            imageUrl: it.imageUrl || (cached && cached.imageUrl) || ''
+          };
+        });
+        const shObj = {
+          ...base,
+          missingCount: short,
+          items,
+          title: '',
+          imageUrl: ''
+        };
+        syncShortageSummary(shObj);
         report.totalShortageUnits += short;
-        report.pureShortages.push({ ...base, missingCount: short });
+        report.pureShortages.push(shObj);
       }
       misByCell.forEach(m => {
         report.totalMismatchUnits += m.count;
@@ -2151,6 +2645,7 @@
     const tm = entry.timing || { totalMs: 0, activeMs: 0 };
     return [
       t('tgTitle'),
+      t('tgVersion', VERSION),
       t('tgPvz', entry.pvzName, entry.dpKey),
       t('tgDate', entry.date, entry.time),
       t('tgAuditor', entry.auditor),
@@ -2178,21 +2673,25 @@
     return '';
   }
 
-  // Token haqiqiyligi (getMe) tekshiriladi
-  async function checkTelegramConfig() {
+  async function verifyTelegramBot() {
     const syncErr = checkTelegramConfigSync();
-    if (syncErr) return syncErr;
+    if (syncErr) return { ok: false, error: syncErr };
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 10000);
       const res = await fetch(`https://api.telegram.org/bot${getTgToken()}/getMe`, { signal: ctrl.signal });
       clearTimeout(timer);
       const j = await res.json().catch(() => null);
-      if (!res.ok || !j || !j.ok) return t('tgCheckFail');
+      if (!res.ok || !j || !j.ok) return { ok: false, error: t('tgCheckFail') };
+      return { ok: true, username: (j.result && (j.result.username || j.result.first_name)) || 'bot' };
     } catch (e) {
-      return t('tgCheckFail');
+      return { ok: false, error: t('tgCheckFail') };
     }
-    return '';
+  }
+
+  async function checkTelegramConfig() {
+    const r = await verifyTelegramBot();
+    return r.ok ? '' : r.error;
   }
 
   async function sendTgDocTo(token, chatId, blob, filename, caption) {
@@ -2215,7 +2714,6 @@
     return false;
   }
 
-  // Excel barcha chat ID larga yuboriladi. Muvaffaqiyatli yuborilganlar soni qaytadi.
   async function sendTelegramReport(blob, filename, caption) {
     const token = getTgToken();
     const chats = getTgChats();
@@ -2258,7 +2756,6 @@
     const PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
     const DOC_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
-    // Rasmli varaqlar uchun drawing raqamlari
     const drawingNoOf = {};
     let drawingCount = 0;
     sheets.forEach((s, idx) => { if (s.images && s.images.length) drawingNoOf[idx] = ++drawingCount; });
@@ -2411,7 +2908,6 @@
     return new Blob(parts, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   }
 
-  // Excel faylni tayyorlaydi (yuklamaydi). Ikki varaq: akt va buyurtmasiz qabul.
   function buildCleanXlsxFile(reportData, auditMeta, imgs) {
     refreshLocale();
     const report = reportData || state.lastReport || buildReport();
@@ -2431,11 +2927,37 @@
     const wms = report.wmsUnlisted || [];
     const tm = auditMeta ? (auditMeta.timing || null) : (timing.startedAt ? timingSnapshot() : null);
 
+    const media = [];
+    const mediaNoByUrl = new Map();
+    const makeImgCell = (url, rowIdx, col, anchors, heights) => {
+      if (!url) return '';
+      const png = imgs ? imgs.get(url) : null;
+      if (png) {
+        let k = mediaNoByUrl.get(url);
+        if (!k) {
+          k = media.length + 1;
+          media.push({ name: `image${k}.png`, bytes: png.bytes });
+          mediaNoByUrl.set(url, k);
+        }
+        anchors.push({ row: rowIdx, col, mediaNo: k, w: png.w, h: png.h });
+        heights[rowIdx] = 66;
+        return '';
+      }
+      if (url.length <= 240) {
+        const label = t('xImgLink');
+        return { f: `HYPERLINK("${url.replace(/"/g, '""')}","${label.replace(/"/g, '""')}")`, v: label };
+      }
+      return '';
+    };
+
+    const s1Imgs = [];
+    const s1Heights = {};
     const rows = [];
     rows.push([t('xTitle')]);
     rows.push([t('xPvz'), `${pvzName} (ID: ${dpKey})`, '', t('xDate'), `${dateStr} ${timeStr}`]);
     rows.push([t('xMgr'), t('mgrName'), '', t('xStatus'), t('xStatusDone')]);
     rows.push([t('xAuditor'), auditor]);
+    rows.push([t('xVersion'), 'v' + VERSION]);
     rows.push([]);
     rows.push([t('xSummary')]);
     rows.push([t('xHdrInd'), t('xHdrQty'), t('xHdrStatus')]);
@@ -2455,12 +2977,24 @@
     ]);
     rows.push([]);
 
+    // Bo'lim 1: Kamomad (tovar nomi va rasm bilan)
     rows.push([t('xS1')]);
     if (report.pureShortages.length === 0) rows.push([t('xOkShort')]);
     else {
       rows.push(t('xHdrS1'));
       report.pureShortages.forEach((r, idx) => {
-        rows.push([idx + 1, pidText(r), r.orderId, r.sku, `-${t('pcs', r.missingCount)}`, cellLabel(r.expectedCell), t('xNotFound'), fullName(r.customer), r.customer?.phone || t('noName')]);
+        rows.push([
+          idx + 1,
+          r.title || t('noName'),
+          pidText(r),
+          r.orderId,
+          r.sku,
+          `-${t('pcs', r.missingCount)}`,
+          cellLabel(r.expectedCell),
+          fullName(r.customer),
+          r.customer?.phone || t('noName'),
+          makeImgCell(r.imageUrl || '', rows.length, 9, s1Imgs, s1Heights)
+        ]);
       });
     }
     rows.push([]);
@@ -2499,38 +3033,11 @@
     if (partners.length === 0) rows.push([t('xOkPartner')]);
     else {
       rows.push(t('xHdrS5'));
-      partners.forEach(p => {
-        rows.push([partners.indexOf(p) + 1, pidText(p), p.orderId, statusText(p.status), p.planQty, p.factQty, plainFound(p.found), fullName(p.customer), partnerAction(p.status)]);
+      partners.forEach((p, idx) => {
+        rows.push([idx + 1, pidText(p), p.orderId, statusText(p.status), p.planQty, p.factQty, plainFound(p.found), fullName(p.customer), partnerAction(p.status)]);
       });
     }
 
-    // Rasm katakchalari: PNG bo'lsa rasm, bo'lmasa havola (HYPERLINK)
-    const media = [];
-    const mediaNoByUrl = new Map();
-    const makeImgCell = (url, rowIdx, col, anchors, heights) => {
-      if (!url) return '';
-      const png = imgs ? imgs.get(url) : null;
-      if (png) {
-        let k = mediaNoByUrl.get(url);
-        if (!k) {
-          k = media.length + 1;
-          media.push({ name: `image${k}.png`, bytes: png.bytes });
-          mediaNoByUrl.set(url, k);
-        }
-        anchors.push({ row: rowIdx, col, mediaNo: k, w: png.w, h: png.h });
-        heights[rowIdx] = 66;
-        return '';
-      }
-      if (url.length <= 240) {
-        const label = t('xImgLink');
-        return { f: `HYPERLINK("${url.replace(/"/g, '""')}","${label.replace(/"/g, '""')}")`, v: label };
-      }
-      return '';
-    };
-
-    // BO'LIM 6 (1-varaq): buyurtmasiz qabul va WMS, rasm bilan
-    const s1Imgs = [];
-    const s1Heights = {};
     if (acc.length || wms.length) {
       rows.push([]);
       rows.push([t('xS6')]);
@@ -2590,14 +3097,13 @@
     }
 
     const blob = createRealXlsxBlob([
-      { name: t('sheetName'), rows, cols: [6, 38, 14, 24, 16, 18, 24, 28, 44, 18], images: s1Imgs, rowHeights: s1Heights },
+      { name: t('sheetName'), rows, cols: [6, 38, 22, 16, 24, 16, 18, 24, 24, 18], images: s1Imgs, rowHeights: s1Heights },
       { name: t('sheetName2'), rows: rows2, cols: [6, 18, 18, 40, 14, 22, 30, 16, 46], images: s2Imgs, rowHeights: s2Heights }
     ], media);
     const filename = sanitizeFileName(`${t('sheetName')}_${pvzName}_${String(dateStr).replace(/\./g, '-')}.xlsx`);
     return { blob, filename };
   }
 
-  // Rasm (CORS ruxsat bersa): 80px gacha kichraytirilgan PNG. Aks holda null.
   const imgPngCache = new Map();
   function imageToPng(url) {
     if (imgPngCache.has(url)) return imgPngCache.get(url);
@@ -2630,11 +3136,10 @@
     return job;
   }
 
-  // Hisobotdagi tovar rasmlarini oldindan yuklaydi (6 tadan parallel, 300 tagacha)
   async function prepareReportImages(report) {
     const urls = [];
     const seen = new Set();
-    [report.inAcceptance, report.wmsUnlisted].forEach(list => (list || []).forEach(x => {
+    [report.pureShortages, report.inAcceptance, report.wmsUnlisted].forEach(list => (list || []).forEach(x => {
       if (x.imageUrl && !seen.has(x.imageUrl) && urls.length < 300) {
         seen.add(x.imageUrl);
         urls.push(x.imageUrl);
@@ -2652,9 +3157,11 @@
     return out;
   }
 
-  // Excel (rasmlar bilan): saqlashda va tarixdan yuklashda ishlatiladi
   async function buildCleanXlsxFileAsync(reportData, auditMeta) {
     const report = reportData || state.lastReport || buildReport();
+    if (!auditMeta && S.loadShortageDetails) {
+      await enrichShortageProducts(report);
+    }
     const imgs = await prepareReportImages(report);
     return buildCleanXlsxFile(report, auditMeta, imgs);
   }
@@ -2675,11 +3182,6 @@
     downloadBlob(f.blob, f.filename);
   }
 
-  async function exportCurrentXlsx() {
-    const f = await buildCleanXlsxFileAsync(buildReport(), null);
-    downloadBlob(f.blob, f.filename);
-  }
-
   // ---------------------------------------------------------------- history
   function getHistoryList() {
     try {
@@ -2687,6 +3189,13 @@
       const parsed = raw ? JSON.parse(raw) : [];
       return Array.isArray(parsed) ? parsed : [];
     } catch (e) { return []; }
+  }
+
+  function historySizeKb() {
+    try {
+      const raw = localStorage.getItem(HISTORY_KEY) || '';
+      return Math.round((raw.length * 2) / 1024);
+    } catch (e) { return 0; }
   }
 
   function writeHistory(list) {
@@ -2702,15 +3211,23 @@
     return false;
   }
 
-  // "Завершить целиком": saqlaydi, Excel ni yuklaydi (sozlama bo'lsa) va Telegram ga yuboradi
   async function saveAuditPermanently() {
     refreshLocale(true);
     if (state.savedInSession) {
-      alert(t('alreadySaved'));
+      showToast(t('alreadySaved'), 'warn');
       return;
     }
 
+    const saveBtn = $('u-act-save');
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML = `<span class="uz-spin"></span> ${escHtml(t('btnSaving'))}`;
+    }
+
     const report = buildReport();
+    if (S.loadShortageDetails) {
+      await enrichShortageProducts(report);
+    }
     const now = new Date();
     const partnerIssues = report.partnerOrders.filter(p => p.status !== 'OK');
     const tm = timingSnapshot();
@@ -2752,6 +3269,7 @@
       finishTiming();
     }
     soundSuccess();
+    updateBadges();
 
     const file = await buildCleanXlsxFileAsync(report, {
       date: auditEntry.date,
@@ -2764,235 +3282,421 @@
       totalScanned: auditEntry.stats.totalScanned,
       timing: auditEntry.timing
     });
-    if (S.autoDownload || !saved) downloadBlob(file.blob, file.filename);
+    if (S.autoDownload) {
+      downloadBlob(file.blob, file.filename);
+    }
     renderHeadActions('report');
 
     if (!saved) {
-      alert(t('saveFail'));
+      showToast(t('saveFail'), 'warn', 5000);
       return;
     }
     const total = getTgChats().length;
     const sent = await sendTelegramReport(file.blob, file.filename, buildTelegramText(auditEntry));
-    if (sent === total) alert(t('savedOk', state.activePvzName));
-    else alert(`${t('savedOk', state.activePvzName)}\n\n${t('tgSentFail', sent, total)}`);
+    if (sent === total) {
+      showToast(`${t('toastSaved')} · ${t('toastTgOk', sent, total)}`, 'ok', 4500);
+    } else {
+      showToast(t('tgSentFail', sent, total), 'warn', 6000);
+    }
   }
 
   const getTgToken = () => String(S.tgToken || '').trim();
   const getTgChats = () => TG_CHAT_IDS.slice();
 
-  // ---------------------------------------------------------------- CSS
+  // ---------------------------------------------------------------- CSS (v2.3.0 Obsidian Aurora / Porcelain Minimal)
   const CSS = `
-#uzum-inv-btn{position:fixed;top:12px;left:0;z-index:999999;display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;margin:0;border:0;border-radius:12px;cursor:pointer;color:#fff;font:700 13px/1 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap;background:linear-gradient(135deg,#a78bfa 0%,#7c3aed 100%);box-shadow:0 8px 20px rgba(124,58,237,.35),inset 0 1px 0 rgba(255,255,255,.2);transition:transform .15s ease,box-shadow .2s ease,filter .2s ease;outline:none}
-#uzum-inv-btn:hover{transform:translateY(-1px);filter:brightness(1.06)}
-#uzum-inv-btn:active{transform:translateY(0)}
-#uzum-inv-btn:focus-visible{box-shadow:0 0 0 3px rgba(167,139,250,.5)}
-#uzum-inv-modal{--bg:#f4f1fb;--side:#fff;--surface:#fff;--surface-2:#f4f0fc;--surface-3:#e8e0f7;--line:#e7e0f5;--line-2:#d3c6ea;--text:#1b1433;--muted:#6f6894;--primary:#7c3aed;--primary-2:#a855f7;--primary-ink:#fff;--ok:#059669;--bad:#e11d48;--warn:#d97706;--acc:#0284c7;--ret:#ea580c;--info:#4f46e5;--par:#c026d3;--mut:#64748b;--shadow:0 30px 80px rgba(46,16,101,.22);display:none;position:fixed;inset:0;z-index:1000000;align-items:center;justify-content:center;padding:20px;background:rgba(30,20,60,.45);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:14px;line-height:1.45;color:var(--text)}
-@media (prefers-color-scheme:dark){#uzum-inv-modal{--bg:#0f0b1d;--side:#171130;--surface:#1c1538;--surface-2:#241b47;--surface-3:#2f2459;--line:#33295a;--line-2:#463a74;--text:#f3efff;--muted:#a79cd0;--primary:#a78bfa;--primary-2:#c084fc;--primary-ink:#1b1038;--ok:#34d399;--bad:#fb7185;--warn:#fbbf24;--acc:#38bdf8;--ret:#fb923c;--info:#818cf8;--par:#e879f9;--mut:#94a3b8;--shadow:0 30px 80px rgba(0,0,0,.6)}}
+@keyframes uzBackdropIn{from{opacity:0;backdrop-filter:blur(0)}to{opacity:1;backdrop-filter:blur(14px)}}
+@keyframes uzModalIn{from{opacity:0;transform:translateY(22px) scale(.96)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes uzScreenIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+@keyframes uzPopIn{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes uzRowIn{from{opacity:0;transform:translateX(-12px)}to{opacity:1;transform:translateX(0)}}
+@keyframes uzSpin{to{transform:rotate(360deg)}}
+@keyframes uzPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.8)}}
+@keyframes uzAurora{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+@keyframes uzShimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
+@keyframes uzShake{0%,100%{transform:translateX(0)}20%,60%{transform:translateX(-5px)}40%,80%{transform:translateX(5px)}}
+@keyframes uzFlash{0%{box-shadow:0 0 0 0 var(--flash-c,rgba(139,92,246,.6)),inset 0 0 0 999px var(--flash-bg,rgba(139,92,246,.14))}100%{box-shadow:0 0 0 14px transparent,inset 0 0 0 999px transparent}}
+@keyframes uzToastIn{from{opacity:0;transform:translateY(16px) scale(.95)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes uzToastOut{to{opacity:0;transform:translateY(8px) scale(.95)}}
+@keyframes uzHighlight{0%{box-shadow:0 0 0 3px var(--primary),0 0 28px color-mix(in srgb,var(--primary) 35%,transparent)}100%{box-shadow:0 0 0 0 transparent}}
+@keyframes uzHaloSpin{to{transform:rotate(360deg)}}
+
+#uzum-inv-btn{position:fixed;top:12px;left:0;z-index:999999;display:inline-flex;align-items:center;gap:9px;height:40px;padding:0 18px;margin:0;border:1px solid rgba(255,255,255,.22);border-radius:14px;cursor:pointer;color:#fff;font:700 13px/1 "Inter",system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:-.1px;white-space:nowrap;background:linear-gradient(120deg,#7c3aed 0%,#4f46e5 48%,#06b6d4 100%);background-size:180% 180%;animation:uzAurora 7s ease infinite;box-shadow:0 10px 28px rgba(79,70,229,.42),inset 0 1px 0 rgba(255,255,255,.32);transition:transform .18s cubic-bezier(.22,1,.36,1),box-shadow .2s ease,filter .2s ease;outline:none}
+#uzum-inv-btn:hover{transform:translateY(-2px) scale(1.02);box-shadow:0 14px 34px rgba(124,58,237,.52),inset 0 1px 0 rgba(255,255,255,.4);filter:brightness(1.06)}
+#uzum-inv-btn:active{transform:translateY(0) scale(.99)}
+#uzum-inv-btn:focus-visible{box-shadow:0 0 0 3px rgba(139,92,246,.5)}
+#uzum-inv-btn .uz-btn-dot{width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.3);animation:uzPulse 1.7s ease-in-out infinite}
+
+#uzum-inv-modal{
+  --bg:#060a14;
+  --bg-grad:radial-gradient(ellipse 65% 48% at 10% -8%,rgba(139,92,246,.22),transparent 62%),radial-gradient(ellipse 55% 44% at 92% 108%,rgba(6,182,212,.16),transparent 60%),radial-gradient(ellipse 40% 35% at 70% 10%,rgba(99,102,241,.11),transparent 65%);
+  --side:linear-gradient(180deg,#0b1020 0%,#080d1a 100%);
+  --surface:rgba(15,23,42,.86);
+  --surface-2:rgba(22,33,58,.86);
+  --surface-3:rgba(30,45,78,.92);
+  --line:rgba(148,163,184,.12);
+  --line-2:rgba(148,163,184,.22);
+  --spec:inset 0 1px 0 rgba(255,255,255,.06);
+  --text:#f1f5ff;--muted:#8fa3c7;
+  --primary:#8b5cf6;--primary-2:#6366f1;--accent:#22d3ee;
+  --primary-grad:linear-gradient(135deg,#8b5cf6 0%,#6366f1 55%,#0ea5e9 100%);
+  --ok:#10b981;--bad:#f43f5e;--warn:#f59e0b;--acc:#06b6d4;--ret:#a78bfa;--info:#3b82f6;--par:#e879f9;--mut:#64748b;
+  --shadow:0 36px 100px rgba(0,0,0,.85);--card-shadow:0 10px 30px rgba(0,0,0,.28),var(--spec);
+  --backdrop:rgba(2,6,18,.78);
+  display:none;position:fixed;inset:0;z-index:1000000;align-items:center;justify-content:center;padding:18px;
+  background:var(--backdrop);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  font-family:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:14px;line-height:1.45;color:var(--text);
+  animation:uzBackdropIn .22s ease both
+}
+#uzum-inv-modal.uz-light{
+  --bg:#f4f6fb;
+  --bg-grad:radial-gradient(ellipse 65% 48% at 10% -8%,rgba(139,92,246,.11),transparent 62%),radial-gradient(ellipse 55% 44% at 92% 108%,rgba(6,182,212,.1),transparent 60%);
+  --side:linear-gradient(180deg,#11182c 0%,#0b1120 100%);
+  --surface:#ffffff;--surface-2:#f6f8fd;--surface-3:#eaeff9;
+  --line:rgba(15,23,42,.07);--line-2:rgba(15,23,42,.15);
+  --spec:inset 0 1px 0 rgba(255,255,255,.8);
+  --text:#0f172a;--muted:#5b6c89;
+  --shadow:0 30px 84px rgba(15,23,42,.22);--card-shadow:0 6px 22px rgba(15,23,42,.05),var(--spec);
+  --backdrop:rgba(15,23,42,.44)
+}
 #uzum-inv-modal *{box-sizing:border-box}
 #uzum-inv-modal button,#uzum-inv-modal input,#uzum-inv-modal select{font:inherit}
-#uzum-inv-modal .s-ok{--c:var(--ok);--cs:color-mix(in srgb,var(--ok) 14%,transparent)}
-#uzum-inv-modal .s-bad{--c:var(--bad);--cs:color-mix(in srgb,var(--bad) 14%,transparent)}
+#uzum-inv-modal.uz-no-anim,#uzum-inv-modal.uz-no-anim *{animation:none!important;transition:none!important}
+@media (prefers-reduced-motion:reduce){#uzum-inv-modal,#uzum-inv-modal *,#uzum-inv-btn{animation:none!important;transition:none!important}}
+
+#uzum-inv-modal .s-ok{--c:var(--ok);--cs:color-mix(in srgb,var(--ok) 13%,transparent)}
+#uzum-inv-modal .s-bad{--c:var(--bad);--cs:color-mix(in srgb,var(--bad) 13%,transparent)}
 #uzum-inv-modal .s-warn{--c:var(--warn);--cs:color-mix(in srgb,var(--warn) 14%,transparent)}
-#uzum-inv-modal .s-acc{--c:var(--acc);--cs:color-mix(in srgb,var(--acc) 14%,transparent)}
-#uzum-inv-modal .s-ret{--c:var(--ret);--cs:color-mix(in srgb,var(--ret) 14%,transparent)}
-#uzum-inv-modal .s-info{--c:var(--info);--cs:color-mix(in srgb,var(--info) 14%,transparent)}
-#uzum-inv-modal .s-par{--c:var(--par);--cs:color-mix(in srgb,var(--par) 14%,transparent)}
-#uzum-inv-modal .s-mut{--c:var(--mut);--cs:color-mix(in srgb,var(--mut) 14%,transparent)}
-#uzum-inv-modal .s-search{--c:var(--primary);--cs:color-mix(in srgb,var(--primary) 14%,transparent)}
-#uzum-inv-modal.uz-large{font-size:16px}
-#uzum-inv-modal .uz-app{width:min(1140px,100%);height:min(92vh,920px);display:grid;grid-template-columns:236px minmax(0,1fr);background:var(--bg);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:var(--shadow)}
-#uzum-inv-modal .uz-side{display:flex;flex-direction:column;gap:16px;padding:20px 16px;background:var(--side);border-right:1px solid var(--line);min-height:0;overflow:auto}
-#uzum-inv-modal .uz-brand{display:flex;align-items:center;gap:12px;padding:4px 6px}
-#uzum-inv-modal .uz-logo{width:42px;height:42px;flex-shrink:0;border-radius:14px;display:grid;place-items:center;font-weight:900;font-size:19px;color:#fff;background:linear-gradient(135deg,var(--primary-2),var(--primary));box-shadow:0 10px 24px color-mix(in srgb,var(--primary) 35%,transparent)}
-#uzum-inv-modal .uz-brand-t{font-weight:800;font-size:15px}
-#uzum-inv-modal .uz-brand-s{font-size:11.5px;color:var(--muted);margin-top:2px}
-#uzum-inv-modal .uz-nav{display:flex;flex-direction:column;gap:6px}
-#uzum-inv-modal .uz-navbtn{display:flex;align-items:center;gap:10px;width:100%;padding:11px 12px;border:0;border-radius:12px;background:transparent;color:var(--muted);font-weight:700;font-size:13.5px;text-align:left;cursor:pointer;transition:background .15s,color .15s}
-#uzum-inv-modal .uz-navbtn:hover{background:var(--surface-2);color:var(--text)}
-#uzum-inv-modal .uz-navbtn.active{background:var(--primary);color:var(--primary-ink);box-shadow:0 8px 20px color-mix(in srgb,var(--primary) 30%,transparent)}
-#uzum-inv-modal .uz-navic{width:18px;text-align:center;font-size:15px}
-#uzum-inv-modal .uz-badge{margin-left:auto;min-width:22px;height:20px;padding:0 6px;border-radius:999px;display:grid;place-items:center;font-size:11px;font-weight:900;color:#fff;background:var(--acc)}
-#uzum-inv-modal .uz-navbottom{margin-top:auto;display:flex;flex-direction:column;gap:6px;padding-top:12px;border-top:1px solid var(--line)}
-#uzum-inv-modal .uz-pvzcard{padding:12px 14px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);display:flex;flex-direction:column;gap:3px}
-#uzum-inv-modal .uz-pvzcard b{font-size:15px;font-weight:800;word-break:break-all}
-#uzum-inv-modal .uz-pvzcard small{color:var(--muted);font-family:ui-monospace,Consolas,monospace;word-break:break-all}
+#uzum-inv-modal .s-acc{--c:var(--acc);--cs:color-mix(in srgb,var(--acc) 13%,transparent)}
+#uzum-inv-modal .s-ret{--c:var(--ret);--cs:color-mix(in srgb,var(--ret) 13%,transparent)}
+#uzum-inv-modal .s-info{--c:var(--info);--cs:color-mix(in srgb,var(--info) 13%,transparent)}
+#uzum-inv-modal .s-par{--c:var(--par);--cs:color-mix(in srgb,var(--par) 13%,transparent)}
+#uzum-inv-modal .s-mut{--c:var(--mut);--cs:color-mix(in srgb,var(--mut) 13%,transparent)}
+#uzum-inv-modal .s-search{--c:var(--primary);--cs:color-mix(in srgb,var(--primary) 13%,transparent)}
+#uzum-inv-modal.uz-large{font-size:15.5px}
+
+#uzum-inv-modal .uz-app{position:relative;width:min(1200px,100%);height:min(92vh,900px);display:grid;grid-template-columns:246px minmax(0,1fr);background:var(--bg);background-image:var(--bg-grad);border:1px solid var(--line-2);border-radius:26px;overflow:hidden;box-shadow:var(--shadow);animation:uzModalIn .3s cubic-bezier(.22,1,.36,1) both}
+#uzum-inv-modal .uz-app::before{content:"";position:absolute;top:0;left:0;right:0;height:3px;z-index:5;background:linear-gradient(90deg,#8b5cf6,#6366f1,#22d3ee,#10b981,#8b5cf6);background-size:200% 100%;animation:uzAurora 6s linear infinite;pointer-events:none}
+
+#uzum-inv-modal .uz-side{position:relative;display:flex;flex-direction:column;gap:18px;padding:26px 14px 18px;background:var(--side);color:#fff;min-height:0;overflow:auto;border-right:1px solid rgba(255,255,255,.07)}
+#uzum-inv-modal .uz-side::before{content:"";position:absolute;top:-60px;left:-40px;width:220px;height:220px;border-radius:50%;background:radial-gradient(circle,rgba(139,92,246,.22),transparent 70%);pointer-events:none}
+#uzum-inv-modal .uz-brand{position:relative;display:flex;align-items:center;gap:12px;padding:4px 8px}
+#uzum-inv-modal .uz-logo{width:44px;height:44px;flex-shrink:0;border-radius:14px;display:grid;place-items:center;font-weight:900;font-size:20px;color:#fff;background:var(--primary-grad);box-shadow:0 10px 24px rgba(139,92,246,.46),inset 0 1px 0 rgba(255,255,255,.35)}
+#uzum-inv-modal .uz-brand-t{font-weight:800;font-size:15.5px;color:#fff;letter-spacing:-.3px}
+#uzum-inv-modal .uz-brand-s{display:inline-flex;align-items:center;gap:6px;padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.09);font-size:11px;color:rgba(255,255,255,.78);margin-top:3px;font-weight:700}
+#uzum-inv-modal .uz-nav{position:relative;display:flex;flex-direction:column;gap:5px}
+#uzum-inv-modal .uz-navbtn{position:relative;display:flex;align-items:center;gap:11px;width:100%;padding:11px 12px;border:1px solid transparent;border-radius:14px;background:transparent;color:rgba(255,255,255,.74);font-weight:650;font-size:13.5px;text-align:left;cursor:pointer;transition:all .16s cubic-bezier(.22,1,.36,1)}
+#uzum-inv-modal .uz-navbtn:hover{background:rgba(255,255,255,.08);color:#fff;transform:translateX(3px)}
+#uzum-inv-modal .uz-navbtn.active{background:linear-gradient(135deg,rgba(139,92,246,.28),rgba(34,211,238,.12));border-color:rgba(139,92,246,.45);color:#fff;box-shadow:0 8px 20px rgba(99,102,241,.22),inset 0 1px 0 rgba(255,255,255,.12)}
+#uzum-inv-modal .uz-navic{width:26px;height:26px;flex-shrink:0;display:grid;place-items:center;border-radius:9px;background:rgba(255,255,255,.07);font-size:14px;line-height:1;transition:transform .16s ease}
+#uzum-inv-modal .uz-navbtn:hover .uz-navic{transform:scale(1.08)}
+#uzum-inv-modal .uz-navbtn.active .uz-navic{background:var(--primary-grad);color:#fff;box-shadow:0 4px 12px rgba(139,92,246,.4)}
+#uzum-inv-modal .uz-badge{margin-left:auto;min-width:22px;height:20px;padding:0 7px;border-radius:999px;display:grid;place-items:center;font-size:11px;font-weight:800;color:#fff;background:rgba(255,255,255,.16)}
+#uzum-inv-modal .uz-pvzcard{position:relative;padding:14px 15px;border-radius:16px;background:linear-gradient(145deg,rgba(255,255,255,.08),rgba(255,255,255,.03));border:1px solid rgba(255,255,255,.1);display:flex;flex-direction:column;gap:4px}
+#uzum-inv-modal .uz-pvzcard .uz-lbl{color:rgba(255,255,255,.52);font-size:9.5px}
+#uzum-inv-modal .uz-pvzcard b{font-size:15px;font-weight:800;color:#fff;word-break:break-all}
+#uzum-inv-modal .uz-pvzcard small{color:#67e8f9;font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all}
+#uzum-inv-modal .uz-navbottom{position:relative;margin-top:auto;display:flex;flex-direction:column;gap:7px;padding-top:14px;border-top:1px solid rgba(255,255,255,.09)}
+#uzum-inv-modal .uz-quickrow{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:0 2px}
+#uzum-inv-modal .uz-qbtn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:36px;border-radius:11px;border:1px solid rgba(255,255,255,.11);background:rgba(255,255,255,.05);color:rgba(255,255,255,.88);font-size:12px;font-weight:750;cursor:pointer;transition:all .15s ease}
+#uzum-inv-modal .uz-qbtn:hover{background:rgba(255,255,255,.14);border-color:rgba(139,92,246,.5);transform:translateY(-1px)}
+
 #uzum-inv-modal .uz-main{display:flex;flex-direction:column;min-width:0;min-height:0}
-#uzum-inv-modal .uz-head{display:flex;align-items:flex-start;flex-wrap:wrap;gap:12px 14px;padding:22px 26px 12px;flex-shrink:0}
+#uzum-inv-modal .uz-head{display:flex;align-items:center;flex-wrap:wrap;gap:12px 14px;padding:26px 28px 12px;flex-shrink:0}
 #uzum-inv-modal .uz-head-l{flex:1;min-width:0}
-#uzum-inv-modal .uz-h1{margin:0;font-size:21px;font-weight:800;letter-spacing:-.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#uzum-inv-modal .uz-sub{margin:4px 0 0;font-size:13px;color:var(--muted)}
+#uzum-inv-modal .uz-h1{margin:0;font-size:24px;font-weight:850;letter-spacing:-.6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#uzum-inv-modal .uz-sub{margin:3px 0 0;font-size:13px;color:var(--muted)}
 #uzum-inv-modal .uz-head-a{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-#uzum-inv-modal .uz-x{width:36px;height:36px;flex-shrink:0;display:grid;place-items:center;border-radius:11px;border:1px solid var(--line);background:var(--surface);color:var(--muted);cursor:pointer}
-#uzum-inv-modal .uz-x:hover{color:var(--text);border-color:var(--line-2)}
-#uzum-inv-modal .uz-steps{display:flex;gap:8px;flex-wrap:wrap;padding:0 26px 14px;flex-shrink:0}
-#uzum-inv-modal .uz-step{display:flex;align-items:center;gap:8px;padding:5px 12px 5px 5px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font-size:12.5px;font-weight:700;color:var(--muted)}
-#uzum-inv-modal .uz-dot{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:11.5px;background:var(--surface-3);color:var(--muted)}
-#uzum-inv-modal .uz-step.done{color:var(--text)}
+#uzum-inv-modal .uz-x{width:40px;height:40px;flex-shrink:0;display:grid;place-items:center;border-radius:13px;border:1px solid var(--line-2);background:var(--surface);color:var(--muted);cursor:pointer;font-size:14px;font-weight:700;transition:all .18s cubic-bezier(.22,1,.36,1)}
+#uzum-inv-modal .uz-x:hover{color:#fff;border-color:var(--bad);background:var(--bad);transform:rotate(90deg)}
+
+#uzum-inv-modal .uz-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:0 28px 16px;flex-shrink:0}
+#uzum-inv-modal .uz-step{position:relative;display:flex;align-items:center;gap:10px;min-width:0;padding:10px 14px;border-radius:14px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--spec);font-size:12.5px;font-weight:700;color:var(--muted);transition:all .25s ease}
+#uzum-inv-modal .uz-step .lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#uzum-inv-modal .uz-dot{width:26px;height:26px;flex-shrink:0;border-radius:9px;display:grid;place-items:center;font-size:11.5px;font-weight:850;background:var(--surface-3);color:var(--muted);transition:all .25s ease}
+#uzum-inv-modal .uz-step.done{color:var(--text);border-color:color-mix(in srgb,var(--ok) 35%,transparent);background:color-mix(in srgb,var(--ok) 8%,var(--surface))}
 #uzum-inv-modal .uz-step.done .uz-dot{background:var(--ok);color:#fff}
-#uzum-inv-modal .uz-step.on{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 45%,transparent)}
-#uzum-inv-modal .uz-step.on .uz-dot{background:var(--primary);color:var(--primary-ink)}
-#uzum-inv-modal .uz-body{flex:1;min-height:0;overflow-y:auto;padding:4px 26px 26px}
-#uzum-inv-modal .uz-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:40px;padding:0 16px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface);color:var(--text);font-weight:700;font-size:13px;cursor:pointer;white-space:nowrap;transition:transform .12s,filter .15s,border-color .15s,color .15s}
-#uzum-inv-modal .uz-btn:hover{border-color:var(--primary);color:var(--primary)}
-#uzum-inv-modal .uz-btn:active{transform:translateY(1px)}
+#uzum-inv-modal .uz-step.on{color:var(--text);border-color:color-mix(in srgb,var(--primary) 55%,transparent);background:color-mix(in srgb,var(--primary) 11%,var(--surface));box-shadow:0 6px 20px color-mix(in srgb,var(--primary) 20%,transparent)}
+#uzum-inv-modal .uz-step.on .uz-dot{background:var(--primary-grad);color:#fff}
+
+#uzum-inv-modal .uz-body{flex:1;min-height:0;overflow-y:auto;padding:4px 28px 28px;scroll-behavior:smooth}
+#uzum-inv-modal .uz-body>section{animation:uzScreenIn .26s cubic-bezier(.22,1,.36,1) both}
+#uzum-inv-modal .uz-body::-webkit-scrollbar,#uzum-inv-modal .uz-list::-webkit-scrollbar,#uzum-inv-modal .uz-picker-list::-webkit-scrollbar{width:8px;height:8px}
+#uzum-inv-modal .uz-body::-webkit-scrollbar-thumb,#uzum-inv-modal .uz-list::-webkit-scrollbar-thumb,#uzum-inv-modal .uz-picker-list::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:999px}
+#uzum-inv-modal .uz-body::-webkit-scrollbar-track,#uzum-inv-modal .uz-list::-webkit-scrollbar-track,#uzum-inv-modal .uz-picker-list::-webkit-scrollbar-track{background:transparent}
+
+#uzum-inv-modal .uz-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;padding:0 16px;border-radius:13px;border:1px solid var(--line-2);background:var(--surface);box-shadow:var(--spec);color:var(--text);font-weight:700;font-size:13.5px;cursor:pointer;white-space:nowrap;transition:all .16s cubic-bezier(.22,1,.36,1)}
+#uzum-inv-modal .uz-btn:not(:disabled):hover{border-color:var(--primary);color:var(--primary);background:var(--surface-2);transform:translateY(-1px)}
+#uzum-inv-modal .uz-btn:active{transform:scale(.98)}
 #uzum-inv-modal .uz-btn:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
-#uzum-inv-modal .uz-btn:disabled{opacity:.55;cursor:default;transform:none}
-#uzum-inv-modal .uz-btn.pri{background:linear-gradient(135deg,var(--primary-2),var(--primary));color:#fff;border-color:transparent;box-shadow:0 10px 22px color-mix(in srgb,var(--primary) 30%,transparent)}
-#uzum-inv-modal .uz-btn.pri:hover{color:#fff;filter:brightness(1.07)}
-#uzum-inv-modal .uz-btn.ok{background:linear-gradient(135deg,#34d399,var(--ok));color:#fff;border-color:transparent}
-#uzum-inv-modal .uz-btn.ok:hover{color:#fff}
-#uzum-inv-modal .uz-btn.ghost{background:transparent}
-#uzum-inv-modal .uz-btn.danger{background:color-mix(in srgb,var(--bad) 10%,transparent);color:var(--bad);border-color:transparent}
-#uzum-inv-modal .uz-btn.danger:hover{color:var(--bad);filter:brightness(1.05)}
-#uzum-inv-modal .uz-btn.big{width:100%;min-height:52px;font-size:15px;border-radius:14px}
-#uzum-inv-modal .uz-card{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:18px 20px;min-width:0}
-#uzum-inv-modal .uz-lbl{font-size:11px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:var(--muted)}
+#uzum-inv-modal .uz-btn:disabled{opacity:.46;cursor:default;transform:none}
+#uzum-inv-modal .uz-btn.sm{min-height:34px;padding:0 12px;font-size:12.5px;border-radius:10px}
+#uzum-inv-modal .uz-btn.pri{background:var(--primary-grad);color:#fff;border-color:transparent;box-shadow:0 8px 22px rgba(99,102,241,.36),inset 0 1px 0 rgba(255,255,255,.25)}
+#uzum-inv-modal .uz-btn.pri:not(:disabled):hover{color:#fff;filter:brightness(1.08);box-shadow:0 12px 28px rgba(139,92,246,.46)}
+#uzum-inv-modal .uz-btn.ok{background:linear-gradient(135deg,#10b981,#059669);color:#fff;border-color:transparent;box-shadow:0 8px 22px rgba(16,185,129,.32)}
+#uzum-inv-modal .uz-btn.ok:not(:disabled):hover{color:#fff;filter:brightness(1.06)}
+#uzum-inv-modal .uz-btn.ghost{background:transparent;box-shadow:none}
+#uzum-inv-modal .uz-btn.danger{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 26%,transparent);box-shadow:none}
+#uzum-inv-modal .uz-btn.danger:not(:disabled):hover{color:#fff;background:var(--bad);border-color:var(--bad)}
+#uzum-inv-modal .uz-btn.big{width:100%;min-height:54px;font-size:15px;border-radius:15px}
+
+#uzum-inv-modal .uz-spin{display:inline-block;width:14px;height:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:uzSpin .65s linear infinite;vertical-align:middle}
+#uzum-inv-modal .uz-card{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:20px;min-width:0;box-shadow:var(--card-shadow);backdrop-filter:blur(10px)}
+#uzum-inv-modal .uz-lbl{font-size:10.5px;font-weight:800;letter-spacing:.75px;text-transform:uppercase;color:var(--muted)}
 #uzum-inv-modal .uz-muted{color:var(--muted);font-size:12.5px}
-#uzum-inv-modal .uz-note{margin-top:8px;font-size:12px;color:var(--muted)}
-#uzum-inv-modal .uz-empty{padding:26px;text-align:center;color:var(--muted);background:var(--surface);border:1px dashed var(--line-2);border-radius:16px}
-#uzum-inv-modal .uz-setup{max-width:640px;margin:6px auto 0}
-#uzum-inv-modal .uz-hero{width:68px;height:68px;margin:4px auto 14px;border-radius:22px;display:grid;place-items:center;font-size:30px;background:linear-gradient(135deg,color-mix(in srgb,var(--primary-2) 25%,transparent),color-mix(in srgb,var(--primary) 18%,transparent))}
-#uzum-inv-modal .uz-infos{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:6px 0 4px}
-#uzum-inv-modal .uz-info{display:flex;flex-direction:column;gap:6px;padding:14px 16px;border-radius:14px;background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 30%,transparent);min-width:0}
-#uzum-inv-modal .uz-info b{font-size:15px;font-weight:800;color:var(--c,var(--text));word-break:break-all;font-family:ui-monospace,Consolas,monospace}
-#uzum-inv-modal .uz-dpst{margin-top:12px;padding:11px 14px;border-radius:12px;font-weight:700;font-size:13px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 30%,transparent);border-left:4px solid var(--c,var(--muted))}
-#uzum-inv-modal .uz-admin{margin-top:12px;padding:12px 14px;border-radius:12px;color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent);border-left:4px solid var(--bad);font-size:13px;display:flex;flex-direction:column;gap:4px}
+#uzum-inv-modal .uz-note{margin-top:8px;font-size:12.5px;color:var(--muted)}
+#uzum-inv-modal .uz-empty{padding:28px;text-align:center;color:var(--muted);background:var(--surface-2);border:1px dashed var(--line-2);border-radius:16px}
+
+#uzum-inv-modal .uz-setup{max-width:700px;margin:0 auto}
+#uzum-inv-modal .uz-hero-wrap{position:relative;width:96px;height:96px;margin:2px auto 18px;display:grid;place-items:center}
+#uzum-inv-modal .uz-hero-wrap::before{content:"";position:absolute;inset:0;border-radius:28px;background:conic-gradient(from 0deg,rgba(139,92,246,.5),rgba(34,211,238,.5),rgba(99,102,241,.2),rgba(139,92,246,.5));opacity:.45;padding:2px;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
+#uzum-inv-modal .uz-hero-wrap[data-st="busy"]::before{opacity:1;animation:uzHaloSpin 2s linear infinite}
+#uzum-inv-modal .uz-hero-wrap[data-st="ok"]::before{opacity:1;background:linear-gradient(135deg,#10b981,#22d3ee)}
+#uzum-inv-modal .uz-hero-wrap[data-st="fail"]::before{opacity:1;background:linear-gradient(135deg,#f43f5e,#f59e0b)}
+#uzum-inv-modal .uz-hero{width:78px;height:78px;border-radius:22px;display:grid;place-items:center;font-size:36px;background:linear-gradient(145deg,rgba(139,92,246,.22),rgba(34,211,238,.16));border:1px solid var(--line-2);box-shadow:0 14px 32px color-mix(in srgb,var(--primary) 24%,transparent)}
+#uzum-inv-modal .uz-infos{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:8px 0 4px}
+#uzum-inv-modal .uz-info{position:relative;display:flex;flex-direction:column;gap:6px;padding:15px 17px;border-radius:15px;background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--line-2)) 36%,transparent);overflow:hidden;min-width:0;transition:transform .16s ease,border-color .16s ease}
+#uzum-inv-modal .uz-info::before{content:"";position:absolute;top:0;left:0;width:4px;height:100%;background:var(--c,var(--line-2))}
+#uzum-inv-modal .uz-info:hover{transform:translateY(-2px)}
+#uzum-inv-modal .uz-info b{font-size:16px;font-weight:850;color:var(--c,var(--text));word-break:break-all;font-family:ui-monospace,Consolas,monospace}
+#uzum-inv-modal .uz-dpst{display:flex;align-items:center;gap:10px;margin-top:12px;padding:12px 15px;border-radius:13px;font-weight:750;font-size:13px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 35%,transparent)}
+#uzum-inv-modal .uz-admin{margin-top:12px;padding:13px 15px;border-radius:13px;color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent);border:1px solid color-mix(in srgb,var(--bad) 30%,transparent);font-size:13px;display:flex;flex-direction:column;gap:4px}
 #uzum-inv-modal .uz-admin small{color:var(--muted);white-space:pre-line}
-#uzum-inv-modal .uz-setup-acts{display:grid;grid-template-columns:1fr 2fr;gap:10px;margin-top:16px}
-#uzum-inv-modal .uz-prog{min-height:20px;margin-top:10px;text-align:center;font-size:13px;font-weight:700;color:var(--primary)}
-#uzum-inv-modal .uz-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) 112px;gap:12px;margin-bottom:12px}
-#uzum-inv-modal .uz-stat{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:14px 16px;min-width:0}
-#uzum-inv-modal .uz-stat b{display:block;margin-top:6px;font-size:24px;font-weight:900;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#uzum-inv-modal .uz-stat.hl b{color:var(--primary)}
+#uzum-inv-modal .uz-setup-acts{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+#uzum-inv-modal .uz-setup-acts .uz-btn{flex:1 1 180px}
+#uzum-inv-modal .uz-prog{min-height:22px;margin-top:10px;text-align:center;font-size:13px;font-weight:700;color:var(--accent)}
+
+#uzum-inv-modal .uz-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) 122px;gap:12px;margin-bottom:14px}
+#uzum-inv-modal .uz-stat{position:relative;overflow:hidden;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:16px 18px;min-width:0;box-shadow:var(--card-shadow);transition:transform .16s ease,border-color .16s ease}
+#uzum-inv-modal .uz-stat::before{content:"";position:absolute;top:0;left:0;right:0;height:2px;background:linear-gradient(90deg,transparent,var(--primary),transparent);opacity:.55}
+#uzum-inv-modal .uz-stat:hover{transform:translateY(-2px);border-color:var(--line-2)}
+#uzum-inv-modal .uz-stat b{display:block;margin-top:7px;font-size:28px;font-weight:900;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text);letter-spacing:-.5px}
+#uzum-inv-modal .uz-stat.hl{background:var(--primary-grad);border-color:transparent;box-shadow:0 12px 30px rgba(99,102,241,.42),inset 0 1px 0 rgba(255,255,255,.28)}
+#uzum-inv-modal .uz-stat.hl::before{display:none}
+#uzum-inv-modal .uz-stat.hl .uz-lbl{color:rgba(255,255,255,.82)}
+#uzum-inv-modal .uz-stat.hl b{color:#fff}
 #uzum-inv-modal .uz-stat-ring{display:flex;align-items:center;justify-content:center;padding:10px}
-#uzum-inv-modal .uz-ring{position:relative;width:76px;height:76px}
+#uzum-inv-modal .uz-ring{position:relative;width:80px;height:80px}
 #uzum-inv-modal .uz-ring svg{width:100%;height:100%;transform:rotate(-90deg)}
 #uzum-inv-modal .uz-ring circle{fill:none;stroke-width:7}
 #uzum-inv-modal .uz-ring .bg{stroke:var(--surface-3)}
-#uzum-inv-modal .uz-ring .fg{stroke:var(--primary);stroke-linecap:round;transition:stroke-dashoffset .4s ease}
-#uzum-inv-modal .uz-ring-t{position:absolute;inset:0;display:grid;place-items:center;font-weight:900;font-size:15px}
-#uzum-inv-modal .uz-meter{height:8px;border-radius:999px;background:var(--surface-3);overflow:hidden}
-#uzum-inv-modal .uz-meter>div{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--primary-2),var(--primary));transition:width .35s ease}
-#uzum-inv-modal .uz-barrow{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:8px 2px 16px}
-#uzum-inv-modal .uz-barlbl{font-size:12px;font-weight:700;color:var(--muted)}
-#uzum-inv-modal .uz-timer{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;font-weight:700;color:var(--muted)}
-#uzum-inv-modal .uz-timer b{font-size:18px;font-weight:900;color:var(--primary);font-variant-numeric:tabular-nums}
-#uzum-inv-modal .uz-work{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:12px;margin-bottom:14px}
-#uzum-inv-modal .uz-cellcard{display:flex;flex-direction:column;justify-content:center;min-height:150px;border-radius:18px;padding:18px 20px;color:#fff;background:linear-gradient(150deg,#8b5cf6 0%,#5b21b6 100%);box-shadow:0 14px 30px rgba(91,33,182,.3);min-width:0}
-#uzum-inv-modal .uz-cellcard .uz-lbl{color:rgba(255,255,255,.78)}
-#uzum-inv-modal .uz-cell{margin-top:8px;font-size:clamp(28px,4vw,42px);font-weight:900;line-height:1.05;word-break:break-all}
-#uzum-inv-modal .uz-cell.empty{font-size:15px;font-weight:700;opacity:.85}
-#uzum-inv-modal .uz-lastcard{display:flex;flex-direction:column;gap:10px;justify-content:center}
-#uzum-inv-modal .uz-code{font:700 15px/1.3 ui-monospace,Consolas,monospace;word-break:break-all}
-#uzum-inv-modal .uz-hint{padding:11px 14px;border-radius:12px;font-weight:700;font-size:13px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 30%,transparent);border-left:4px solid var(--c,var(--muted))}
-#uzum-inv-modal .uz-prod{display:flex;gap:12px;align-items:center;padding:10px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);min-width:0}
-#uzum-inv-modal .uz-prod-lg{padding:14px}
-#uzum-inv-modal .uz-pimg{width:64px;height:64px;flex-shrink:0;object-fit:cover;border-radius:12px;background:var(--surface-3)}
+#uzum-inv-modal .uz-ring .fg{stroke:var(--accent);stroke-linecap:round;transition:stroke-dashoffset .45s cubic-bezier(.22,1,.36,1)}
+#uzum-inv-modal .uz-ring-t{position:absolute;inset:0;display:grid;place-items:center;font-weight:900;font-size:15px;font-variant-numeric:tabular-nums}
+
+#uzum-inv-modal .uz-meter{height:10px;border-radius:999px;background:var(--surface-3);overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,.22)}
+#uzum-inv-modal .uz-meter>div{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#8b5cf6,#6366f1,#22d3ee,#10b981,#8b5cf6);background-size:200% 100%;animation:uzShimmer 3s linear infinite;transition:width .4s cubic-bezier(.22,1,.36,1)}
+#uzum-inv-modal .uz-barrow{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:10px 2px 16px}
+#uzum-inv-modal .uz-barlbl{font-size:12.5px;font-weight:750;color:var(--muted)}
+#uzum-inv-modal .uz-timer{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:12.5px;font-weight:700;color:var(--muted);padding:5px 13px;border-radius:999px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--spec)}
+#uzum-inv-modal .uz-timer::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--ok);animation:uzPulse 1.6s ease-in-out infinite}
+#uzum-inv-modal .uz-timer b{font-size:16px;font-weight:900;color:var(--accent);font-variant-numeric:tabular-nums}
+
+#uzum-inv-modal .uz-work{display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.35fr);gap:14px;margin-bottom:14px}
+#uzum-inv-modal .uz-cellcard{position:relative;display:flex;flex-direction:column;justify-content:center;min-height:164px;border-radius:20px;padding:22px 24px;color:#fff;background:radial-gradient(rgba(255,255,255,.16) 1px,transparent 1px) 0 0/16px 16px,linear-gradient(140deg,#7c3aed 0%,#4f46e5 52%,#0284c7 100%);box-shadow:0 16px 36px rgba(79,70,229,.38),inset 0 1px 0 rgba(255,255,255,.28);overflow:hidden;min-width:0}
+#uzum-inv-modal .uz-cellcard::after{content:"";position:absolute;bottom:-46px;right:-46px;width:150px;height:150px;border-radius:50%;background:rgba(34,211,238,.25);filter:blur(18px);pointer-events:none}
+#uzum-inv-modal .uz-cellcard .uz-lbl{position:relative;color:rgba(255,255,255,.82);display:flex;align-items:center;gap:8px}
+#uzum-inv-modal .uz-cellcard .uz-lbl .dot{width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 0 4px rgba(52,211,153,.28);animation:uzPulse 1.6s infinite}
+#uzum-inv-modal .uz-cell{position:relative;margin-top:10px;font-size:clamp(30px,4.2vw,44px);font-weight:900;line-height:1.05;word-break:break-all;letter-spacing:-.8px;font-family:ui-monospace,Consolas,monospace}
+#uzum-inv-modal .uz-cell.empty{font-family:inherit;font-size:15px;font-weight:700;opacity:.9;letter-spacing:0}
+#uzum-inv-modal .uz-lastcard{display:flex;flex-direction:column;gap:10px;justify-content:center;transition:border-color .2s ease}
+#uzum-inv-modal .uz-lastcard.uz-flash{animation:uzFlash .55s ease-out both}
+#uzum-inv-modal .uz-lastcard.uz-shake{animation:uzShake .36s ease-in-out both,uzFlash .55s ease-out both}
+#uzum-inv-modal .uz-code{font:800 17px/1.3 ui-monospace,Consolas,monospace;word-break:break-all;letter-spacing:.3px}
+#uzum-inv-modal .uz-hint{display:flex;align-items:center;gap:8px;padding:11px 14px;border-radius:12px;font-weight:750;font-size:13px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 28%,transparent)}
+
+#uzum-inv-modal .uz-prod{display:flex;gap:12px;align-items:center;padding:10px 12px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);min-width:0;animation:uzPopIn .2s ease both}
+#uzum-inv-modal .uz-prod-lg{padding:14px;margin-top:10px}
+#uzum-inv-modal .uz-pimg{width:62px;height:62px;flex-shrink:0;object-fit:cover;border-radius:12px;background:var(--surface-3);border:1px solid var(--line-2);cursor:zoom-in;transition:transform .16s ease,box-shadow .16s ease}
+#uzum-inv-modal .uz-pimg:hover{transform:scale(1.08);box-shadow:0 8px 20px rgba(0,0,0,.38)}
+#uzum-inv-modal .uz-pimg-sm{width:48px;height:48px;border-radius:11px}
 #uzum-inv-modal .uz-prod-lg .uz-pimg{width:96px;height:96px}
+#uzum-inv-modal .uz-pimg-ph{width:48px;height:48px;flex-shrink:0;border-radius:11px;display:grid;place-items:center;background:var(--surface-3);color:var(--muted);border:1px solid var(--line);font-size:18px}
+#uzum-inv-modal .uz-pimg-skel{width:48px;height:48px;flex-shrink:0;border-radius:11px;background:linear-gradient(90deg,var(--surface-2) 25%,var(--surface-3) 50%,var(--surface-2) 75%);background-size:200% 100%;animation:uzShimmer 1.3s ease-in-out infinite}
 #uzum-inv-modal .uz-pinfo{display:flex;flex-direction:column;gap:3px;min-width:0}
 #uzum-inv-modal .uz-pinfo b{font-size:13.5px;font-weight:800;word-break:break-word}
 #uzum-inv-modal .uz-pinfo small{color:var(--muted);font-size:12px;word-break:break-word}
+#uzum-inv-modal .uz-sh-prod{display:flex;flex-direction:column;gap:3px;min-width:190px;max-width:340px}
+#uzum-inv-modal .uz-sh-prod b{font-size:13px;font-weight:750;line-height:1.3;word-break:break-word}
+#uzum-inv-modal .uz-sh-prod small{font-size:11.5px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;word-break:break-all}
+#uzum-inv-modal .uz-sh-multi{display:flex;flex-direction:column;gap:6px}
+#uzum-inv-modal .uz-sh-item{display:flex;align-items:center;gap:8px}
+
 #uzum-inv-modal .uz-scanrow{display:flex;gap:10px;margin-bottom:16px}
-#uzum-inv-modal .uz-scan{flex:1;min-width:0;min-height:52px;padding:0 18px;border-radius:14px;border:2px solid var(--primary);background:var(--surface);color:var(--text);font-size:15px;font-weight:600;outline:none;box-shadow:0 0 0 4px color-mix(in srgb,var(--primary) 12%,transparent)}
+#uzum-inv-modal .uz-scanwrap{position:relative;flex:1;min-width:0;display:flex;align-items:center}
+#uzum-inv-modal .uz-scanic{position:absolute;left:15px;width:20px;height:20px;color:var(--primary);opacity:.85;pointer-events:none}
+#uzum-inv-modal .uz-scanwrap .uz-scan{padding-left:44px}
+#uzum-inv-modal .uz-scan{width:100%;flex:1;min-width:0;min-height:52px;padding:0 16px;border-radius:14px;border:2px solid color-mix(in srgb,var(--primary) 58%,var(--line-2));background:var(--surface);box-shadow:var(--spec);color:var(--text);font-size:15px;font-weight:650;outline:none;transition:border-color .16s,box-shadow .16s}
+#uzum-inv-modal .uz-scan:focus{border-color:var(--accent);box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 18%,transparent),0 8px 24px color-mix(in srgb,var(--primary) 20%,transparent)}
 #uzum-inv-modal .uz-listh{display:flex;align-items:center;justify-content:space-between;margin:0 2px 10px}
 #uzum-inv-modal .uz-listh span{font-weight:800;font-size:14px}
-#uzum-inv-modal .uz-list{max-height:300px;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:16px}
+#uzum-inv-modal .uz-list{max-height:310px;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--card-shadow)}
+#uzum-inv-modal .uz-list tbody tr:first-child{animation:uzRowIn .24s ease both}
 #uzum-inv-modal .uz-search{margin-bottom:14px}
 #uzum-inv-modal .uz-search .uz-scanrow{margin:10px 0 0}
-#uzum-inv-modal .uz-search .uz-scanrow .uz-scan{min-height:46px;font-size:14px}
+#uzum-inv-modal .uz-search .uz-scanrow .uz-scan{min-height:48px;font-size:14px}
+
 #uzum-inv-modal .uz-tw{overflow-x:auto}
 #uzum-inv-modal .uz-tbl{width:100%;min-width:560px;border-collapse:separate;border-spacing:0;font-size:13px}
-#uzum-inv-modal .uz-tbl th{position:sticky;top:0;z-index:1;padding:11px 14px;text-align:left;background:var(--surface-2);color:var(--muted);font-size:10.5px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;white-space:nowrap}
-#uzum-inv-modal .uz-tbl td{padding:12px 14px;border-top:1px solid var(--line);vertical-align:middle}
-#uzum-inv-modal .uz-tbl tbody tr:hover td{background:var(--surface-2)}
+#uzum-inv-modal .uz-tbl th{position:sticky;top:0;z-index:1;padding:12px 15px;text-align:left;background:var(--surface-2);color:var(--muted);font-size:10.5px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;white-space:nowrap}
+#uzum-inv-modal .uz-tbl td{padding:12px 15px;border-top:1px solid var(--line);vertical-align:middle}
+#uzum-inv-modal .uz-tbl tbody tr{transition:background .12s ease}
+#uzum-inv-modal .uz-tbl tbody tr:hover td{background:color-mix(in srgb,var(--primary) 6%,var(--surface-2))}
 #uzum-inv-modal .uz-tbl .r{text-align:right;font-weight:800;white-space:nowrap}
 #uzum-inv-modal .uz-mono{font-family:ui-monospace,Consolas,monospace;font-weight:700}
-#uzum-inv-modal .uz-tag{display:inline-flex;align-items:center;padding:3px 9px;margin-left:6px;border-radius:999px;font-size:10.5px;font-weight:800;white-space:nowrap;vertical-align:middle;color:var(--c,var(--muted));background:var(--cs,var(--surface-2))}
+#uzum-inv-modal .uz-tag{display:inline-flex;align-items:center;padding:3px 9px;margin-left:6px;border-radius:7px;font-size:10.5px;font-weight:800;white-space:nowrap;vertical-align:middle;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 28%,transparent)}
 #uzum-inv-modal .uz-st{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:800;white-space:nowrap;color:var(--c,var(--muted))}
 #uzum-inv-modal .uz-st::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-#uzum-inv-modal .uz-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px}
-#uzum-inv-modal .uz-tile{min-width:0;padding:14px;border-radius:16px;color:var(--c,var(--muted));background:var(--cs,var(--surface));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 28%,transparent)}
-#uzum-inv-modal .uz-tile.link{cursor:pointer}
-#uzum-inv-modal .uz-tile .n{font-size:26px;font-weight:900;line-height:1;font-variant-numeric:tabular-nums}
-#uzum-inv-modal .uz-tile .t{margin-top:7px;font-size:12px;font-weight:700;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#uzum-inv-modal .uz-tile .u{margin-top:4px;font-size:12px;font-weight:800;color:var(--c,var(--muted));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#uzum-inv-modal .uz-banner{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;margin-bottom:14px;border-radius:14px;cursor:pointer;font-weight:800;color:var(--c);background:var(--cs);border:1px solid color-mix(in srgb,var(--c) 35%,transparent)}
-#uzum-inv-modal .uz-meta{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
-#uzum-inv-modal .uz-chip{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font-size:12.5px;font-weight:700;color:var(--muted)}
+
+#uzum-inv-modal .uz-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:11px;margin-bottom:14px}
+#uzum-inv-modal .uz-tile{position:relative;overflow:hidden;min-width:0;padding:16px 15px;border-radius:17px;color:var(--c,var(--muted));background:var(--surface);border:1px solid color-mix(in srgb,var(--c,var(--muted)) 26%,var(--line));box-shadow:var(--card-shadow);cursor:pointer;transition:transform .18s cubic-bezier(.22,1,.36,1),box-shadow .18s ease,border-color .18s ease;animation:uzPopIn .28s cubic-bezier(.22,1,.36,1) both}
+#uzum-inv-modal .uz-tile::before{content:"";position:absolute;top:0;left:0;right:0;height:3px;background:var(--c,var(--muted));opacity:.85}
+#uzum-inv-modal .uz-tile:hover{transform:translateY(-3px);border-color:var(--c,var(--primary));box-shadow:0 12px 26px color-mix(in srgb,var(--c,var(--primary)) 22%,transparent)}
+#uzum-inv-modal .uz-tile .n{font-size:29px;font-weight:900;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.5px}
+#uzum-inv-modal .uz-tile .t{margin-top:8px;font-size:12px;font-weight:750;color:var(--text);opacity:.88;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#uzum-inv-modal .uz-tile .u{margin-top:3px;font-size:12px;font-weight:800;color:var(--c,var(--muted));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+#uzum-inv-modal .uz-rep-bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+#uzum-inv-modal .uz-rep-bar .uz-hsearch{margin-bottom:0;flex:1 1 240px}
+#uzum-inv-modal .uz-photo-st{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:750;color:var(--info);background:color-mix(in srgb,var(--info) 12%,transparent);border:1px solid color-mix(in srgb,var(--info) 28%,transparent)}
+#uzum-inv-modal .uz-photo-st.ok{color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent);border-color:color-mix(in srgb,var(--ok) 28%,transparent)}
+
+#uzum-inv-modal .uz-banner{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;margin-bottom:12px;border-radius:14px;font-weight:800;color:var(--c);background:var(--cs);border:1px solid color-mix(in srgb,var(--c) 35%,transparent)}
+#uzum-inv-modal .uz-meta{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+#uzum-inv-modal .uz-chip{display:inline-flex;align-items:center;gap:6px;padding:7px 13px;border-radius:999px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--spec);font-size:12.5px;font-weight:700;color:var(--muted)}
 #uzum-inv-modal .uz-chip b{color:var(--text);font-weight:900;font-variant-numeric:tabular-nums}
-#uzum-inv-modal .uz-sec{background:var(--surface);border:1px solid var(--line);border-radius:18px;overflow:hidden;margin-bottom:14px}
-#uzum-inv-modal .uz-sec-h{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:13px 18px;border-bottom:1px solid var(--line);background:var(--cs,transparent)}
+#uzum-inv-modal .uz-sec{background:var(--surface);border:1px solid var(--line);border-radius:18px;overflow:hidden;margin-bottom:14px;box-shadow:var(--card-shadow)}
+#uzum-inv-modal .uz-sec.uz-hl{animation:uzHighlight 1.1s ease both}
+#uzum-inv-modal .uz-sec-h{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:13px 18px;border-bottom:1px solid var(--line);background:var(--cs,var(--surface-2))}
 #uzum-inv-modal .uz-sec-t{display:flex;align-items:center;gap:10px;font-weight:800;font-size:14px;color:var(--c,var(--text))}
 #uzum-inv-modal .uz-sec-t::before{content:"";width:10px;height:10px;border-radius:4px;background:var(--c,var(--muted))}
-#uzum-inv-modal .uz-pill{font-size:12px;font-weight:700;color:var(--muted);background:var(--surface);border:1px solid var(--line);padding:4px 11px;border-radius:999px;white-space:nowrap}
+#uzum-inv-modal .uz-pill{font-size:12px;font-weight:750;color:var(--muted);background:var(--surface);border:1px solid var(--line);padding:4px 11px;border-radius:999px;white-space:nowrap}
 #uzum-inv-modal .uz-none{padding:18px;color:var(--muted);font-size:13px}
 #uzum-inv-modal .uz-none.ok{color:var(--ok);font-weight:700}
-#uzum-inv-modal .uz-hsearch{width:min(340px,100%);min-height:44px;padding:0 14px;margin-bottom:14px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface);color:var(--text);outline:none}
-#uzum-inv-modal .uz-hcard{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;padding:16px 18px;margin-bottom:12px;background:var(--surface);border:1px solid var(--line);border-radius:18px}
+
+#uzum-inv-modal .uz-hsearch{width:min(360px,100%);min-height:42px;padding:0 14px;margin-bottom:14px;border-radius:13px;border:1px solid var(--line-2);background:var(--surface);color:var(--text);outline:none;transition:border-color .15s,box-shadow .15s}
+#uzum-inv-modal .uz-hsearch:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}
+#uzum-inv-modal .uz-hcard{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;padding:18px 20px;margin-bottom:12px;background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--card-shadow);transition:transform .16s ease,border-color .16s ease}
+#uzum-inv-modal .uz-hcard:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--primary) 42%,var(--line-2))}
 #uzum-inv-modal .uz-hname{font-weight:800;font-size:15px;min-width:0}
 #uzum-inv-modal .uz-hname small{display:block;margin-top:3px;font-size:12px;color:var(--muted);font-weight:600}
 #uzum-inv-modal .uz-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 #uzum-inv-modal .uz-tc{font-size:11.5px;font-weight:800;padding:4px 10px;border-radius:8px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2))}
-#uzum-inv-modal .uz-acts{display:flex;gap:8px;flex-wrap:wrap}
-#uzum-inv-modal .uz-grp{font-size:11px;font-weight:900;letter-spacing:.6px;text-transform:uppercase;color:var(--primary);margin:12px 0 4px}
-#uzum-inv-modal .uz-setcard{padding:6px 20px;margin-bottom:14px}
-#uzum-inv-modal .uz-setrow{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 0;border-bottom:1px solid var(--line)}
+#uzum-inv-modal .uz-acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+
+#uzum-inv-modal .uz-set-top{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px}
+#uzum-inv-modal .uz-set-top .uz-hsearch{margin-bottom:0;flex:1 1 220px}
+#uzum-inv-modal .uz-set-tabs{display:flex;flex-wrap:wrap;gap:6px}
+#uzum-inv-modal .uz-stab{padding:7px 14px;border-radius:999px;border:1px solid var(--line-2);background:var(--surface);color:var(--muted);font-size:12.5px;font-weight:750;cursor:pointer;transition:all .16s ease}
+#uzum-inv-modal .uz-stab:hover{border-color:var(--primary);color:var(--text);transform:translateY(-1px)}
+#uzum-inv-modal .uz-stab.on{background:var(--primary-grad);border-color:transparent;color:#fff;box-shadow:0 6px 16px rgba(99,102,241,.36)}
+#uzum-inv-modal .uz-grp{display:flex;align-items:center;gap:8px;font-size:11.5px;font-weight:900;letter-spacing:.75px;text-transform:uppercase;color:var(--accent);margin:16px 3px 7px}
+#uzum-inv-modal .uz-setcard{padding:4px 18px;margin-bottom:14px}
+#uzum-inv-modal .uz-setrow{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:15px 0;border-bottom:1px solid var(--line)}
 #uzum-inv-modal .uz-setrow:last-child{border-bottom:0}
-#uzum-inv-modal .uz-setinfo{display:flex;flex-direction:column;gap:3px;min-width:0}
-#uzum-inv-modal .uz-setinfo b{font-size:14px;font-weight:800}
-#uzum-inv-modal .uz-setinfo .uz-muted{font-size:12.5px}
-#uzum-inv-modal .uz-setctl{flex-shrink:0;display:flex;align-items:center;gap:10px}
-#uzum-inv-modal .uz-in{min-height:40px;padding:0 12px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface-2);color:var(--text);font-size:14px;font-weight:700;outline:none}
-#uzum-inv-modal .uz-in:focus{border-color:var(--primary)}
-#uzum-inv-modal .uz-in-sm{width:auto;min-width:120px}
-#uzum-inv-modal .uz-in-wide{width:min(300px,55vw);font-size:13px}
-#uzum-inv-modal .uz-toggle{display:inline-flex;align-items:center;gap:10px;min-height:34px;padding:4px 12px 4px 4px;border-radius:999px;border:1px solid var(--line-2);background:var(--surface-2);color:var(--muted);font-weight:700;font-size:12.5px;cursor:pointer}
-#uzum-inv-modal .uz-toggle-k{width:26px;height:26px;border-radius:50%;background:var(--line-2);transition:background .2s ease}
-#uzum-inv-modal .uz-toggle.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}
-#uzum-inv-modal .uz-toggle.on .uz-toggle-k{background:var(--ok)}
+#uzum-inv-modal .uz-setlead{display:flex;align-items:center;gap:13px;min-width:0;flex:1}
+#uzum-inv-modal .uz-setic{width:38px;height:38px;flex-shrink:0;border-radius:12px;display:grid;place-items:center;font-size:17px;background:var(--surface-2);border:1px solid var(--line-2);box-shadow:var(--spec)}
+#uzum-inv-modal .uz-setinfo{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+#uzum-inv-modal .uz-setinfo b{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:14px;font-weight:800}
+#uzum-inv-modal .uz-setinfo .uz-muted{font-size:12.5px;line-height:1.4}
+#uzum-inv-modal .uz-setctl{flex-shrink:0;display:flex;align-items:center;flex-wrap:wrap;gap:8px;justify-content:flex-end}
+#uzum-inv-modal .uz-in{min-height:40px;padding:0 12px;border-radius:12px;border:1px solid var(--line-2);background:var(--surface-2);color:var(--text);font-size:13.5px;font-weight:700;outline:none;transition:border-color .15s,box-shadow .15s}
+#uzum-inv-modal .uz-in:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}
+#uzum-inv-modal .uz-in-sm{width:auto;min-width:108px}
+#uzum-inv-modal .uz-in-wide{width:min(280px,52vw);font-size:13px;font-family:ui-monospace,Consolas,monospace}
+
+#uzum-inv-modal .uz-toggle{position:relative;display:inline-flex;align-items:center;gap:10px;padding:0;border:0;background:transparent;color:var(--muted);font-weight:750;font-size:12.5px;cursor:pointer}
+#uzum-inv-modal .uz-toggle-track{position:relative;width:50px;height:28px;border-radius:999px;background:var(--surface-3);border:1px solid var(--line-2);transition:background .2s ease,border-color .2s ease}
+#uzum-inv-modal .uz-toggle-k{position:absolute;top:2px;left:2px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.28);transition:transform .24s cubic-bezier(.34,1.56,.64,1)}
+#uzum-inv-modal .uz-toggle.on{color:var(--ok)}
+#uzum-inv-modal .uz-toggle.on .uz-toggle-track{background:linear-gradient(135deg,#10b981,#06b6d4);border-color:transparent}
+#uzum-inv-modal .uz-toggle.on .uz-toggle-k{transform:translateX(22px)}
+
+#uzum-inv-modal .uz-seg{display:inline-flex;padding:3px;border-radius:12px;background:var(--surface-2);border:1px solid var(--line)}
+#uzum-inv-modal .uz-seg button{padding:6px 12px;border:0;border-radius:9px;background:transparent;color:var(--muted);font-size:12.5px;font-weight:750;cursor:pointer;transition:all .16s ease;white-space:nowrap}
+#uzum-inv-modal .uz-seg button:hover{color:var(--text)}
+#uzum-inv-modal .uz-seg button.on{background:var(--primary-grad);color:#fff;box-shadow:0 4px 12px rgba(99,102,241,.36)}
+
 #uzum-inv-modal .uz-range-w{display:flex;align-items:center;gap:10px}
-#uzum-inv-modal .uz-range{width:160px;accent-color:var(--primary)}
-#uzum-inv-modal .uz-setfoot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:6px}
-#uzum-inv-modal.uz-compact .uz-card{padding:12px 14px}
-#uzum-inv-modal.uz-compact .uz-tbl td{padding:8px 10px}
-#uzum-inv-modal.uz-compact .uz-tbl th{padding:8px 10px}
+#uzum-inv-modal .uz-range{width:150px;accent-color:var(--primary);cursor:pointer}
+#uzum-inv-modal .uz-kbd{display:inline-flex;align-items:center;padding:3px 8px;border-radius:7px;background:var(--surface-2);border:1px solid var(--line-2);font:700 11.5px/1.2 ui-monospace,Consolas,monospace;color:var(--text)}
+#uzum-inv-modal .uz-setfoot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:8px;padding:15px 20px;border-radius:18px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--card-shadow)}
+#uzum-inv-modal .uz-usage{width:185px}
+#uzum-inv-modal .uz-usage .uz-meter{height:8px;margin-top:5px}
+#uzum-inv-modal .uz-tg-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end}
+#uzum-inv-modal .uz-tg-st{font-size:12px;font-weight:750;padding:4px 10px;border-radius:8px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 25%,transparent)}
+
+#uzum-inv-modal .uz-picker{margin-top:16px;padding:16px;border-radius:18px;background:var(--surface-2);border:1px solid var(--line-2);animation:uzPopIn .2s ease both}
+#uzum-inv-modal .uz-picker-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+#uzum-inv-modal .uz-picker-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;max-height:320px;overflow:auto;margin-top:12px;padding:2px}
+#uzum-inv-modal .uz-pvzitem{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px 14px;border-radius:13px;border:1px solid var(--line);background:var(--surface);color:var(--text);text-align:left;cursor:pointer;transition:all .15s ease}
+#uzum-inv-modal .uz-pvzitem:hover{border-color:var(--accent);transform:translateY(-1px)}
+#uzum-inv-modal .uz-pvzitem.on{border-color:var(--primary);background:color-mix(in srgb,var(--primary) 13%,var(--surface));padding-right:34px}
+#uzum-inv-modal .uz-pvzitem.on::after{content:"✓";position:absolute;top:11px;right:13px;font-size:13px;font-weight:900;color:var(--accent)}
+#uzum-inv-modal .uz-pvzitem b{font-size:13.5px;font-weight:800;word-break:break-word}
+#uzum-inv-modal .uz-pvzitem small{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:var(--muted)}
+
+#uzum-inv-modal .uz-toasts{position:fixed;right:26px;bottom:26px;z-index:1000010;display:flex;flex-direction:column;gap:8px;max-width:min(380px,90vw);pointer-events:none}
+#uzum-inv-modal .uz-toast{padding:12px 17px;border-radius:14px;font-size:13px;font-weight:750;color:#fff;background:color-mix(in srgb,var(--c,var(--primary)) 86%,#060a14);border:1px solid rgba(255,255,255,.18);box-shadow:0 14px 34px rgba(0,0,0,.42);backdrop-filter:blur(8px);animation:uzToastIn .24s cubic-bezier(.22,1,.36,1) both}
+#uzum-inv-modal .uz-toast.out{animation:uzToastOut .22s ease both}
+
+#uzum-inv-modal .uz-lb{position:fixed;inset:0;z-index:1000020;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(2,6,18,.84);backdrop-filter:blur(10px);animation:uzBackdropIn .18s ease both}
+#uzum-inv-modal .uz-lb-card{position:relative;max-width:min(580px,92vw);max-height:88vh;display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:22px;background:var(--surface);border:1px solid var(--line-2);box-shadow:var(--shadow);animation:uzModalIn .22s cubic-bezier(.22,1,.36,1) both}
+#uzum-inv-modal .uz-lb-x{position:absolute;top:12px;right:12px;z-index:2}
+#uzum-inv-modal .uz-lb-img{max-width:100%;max-height:66vh;object-fit:contain;border-radius:15px;background:var(--surface-2)}
+#uzum-inv-modal .uz-lb-cap{display:flex;flex-direction:column;gap:3px;padding-right:40px}
+#uzum-inv-modal .uz-lb-cap b{font-size:14.5px;font-weight:800}
+#uzum-inv-modal .uz-lb-cap small{color:var(--muted);font-family:ui-monospace,Consolas,monospace}
+
+#uzum-inv-modal.uz-compact .uz-card{padding:13px 15px}
+#uzum-inv-modal.uz-compact .uz-tbl td,#uzum-inv-modal.uz-compact .uz-tbl th{padding:8px 11px}
 #uzum-inv-modal.uz-compact .uz-sec-h{padding:9px 14px}
 #uzum-inv-modal.uz-compact .uz-body{padding:4px 18px 18px}
-#uzum-inv-modal.uz-compact .uz-setrow{padding:9px 0}
+#uzum-inv-modal.uz-compact .uz-setrow{padding:10px 0}
+#uzum-inv-modal .uz-c{color:var(--c,var(--text))}
+
 @media (max-width:980px){
   #uzum-inv-modal .uz-app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
-  #uzum-inv-modal .uz-side{flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 16px;border-right:0;border-bottom:1px solid var(--line);overflow:visible}
-  #uzum-inv-modal .uz-brand-s{display:none}
+  #uzum-inv-modal .uz-side{flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px;padding:16px 16px 12px;overflow:visible}
+  #uzum-inv-modal .uz-side::before,#uzum-inv-modal .uz-brand-s,#uzum-inv-modal .uz-pvzcard{display:none}
   #uzum-inv-modal .uz-nav{flex-direction:row;flex:1;min-width:0}
-  #uzum-inv-modal .uz-navbtn{width:auto;padding:9px 12px}
-  #uzum-inv-modal .uz-pvzcard{display:none}
+  #uzum-inv-modal .uz-navbtn{width:auto;padding:8px 11px}
+  #uzum-inv-modal .uz-navbottom{flex-direction:row;margin-top:0;padding-top:0;border-top:0;align-items:center}
+  #uzum-inv-modal .uz-quickrow{display:none}
   #uzum-inv-modal .uz-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   #uzum-inv-modal .uz-stat-ring{grid-column:span 2}
 }
 @media (max-width:640px){
   #uzum-inv-modal{padding:0}
-  #uzum-inv-modal .uz-app{width:100%;height:100%;border-radius:0;border:0}
-  #uzum-inv-modal .uz-head{padding:16px 16px 10px}
+  #uzum-inv-modal .uz-app{width:100%;height:100%;border-radius:0;border:0;box-shadow:none}
+  #uzum-inv-modal .uz-side{gap:8px;padding:13px 12px 10px}
+  #uzum-inv-modal .uz-brand-t{display:none}
+  #uzum-inv-modal .uz-navbtn{padding:8px 9px;white-space:nowrap}
+  #uzum-inv-modal .uz-navbtn>span:not(.uz-navic):not(.uz-badge){display:none}
+  #uzum-inv-modal .uz-head{padding:14px 16px 10px}
   #uzum-inv-modal .uz-h1{font-size:18px;white-space:normal}
-  #uzum-inv-modal .uz-steps{padding:0 16px 10px}
+  #uzum-inv-modal .uz-steps{padding:0 16px 12px;gap:8px}
+  #uzum-inv-modal .uz-step{justify-content:center;padding:8px}
   #uzum-inv-modal .uz-step .lbl{display:none}
-  #uzum-inv-modal .uz-body{padding:4px 14px 20px}
+  #uzum-inv-modal .uz-body{padding:4px 14px 22px}
   #uzum-inv-modal .uz-infos{grid-template-columns:1fr}
-  #uzum-inv-modal .uz-setup-acts{grid-template-columns:1fr}
+  #uzum-inv-modal .uz-setup-acts .uz-btn{flex:1 1 100%}
   #uzum-inv-modal .uz-work{grid-template-columns:1fr}
   #uzum-inv-modal .uz-stats{gap:8px}
-  #uzum-inv-modal .uz-stat b{font-size:19px}
+  #uzum-inv-modal .uz-stat b{font-size:21px}
   #uzum-inv-modal .uz-tbl{min-width:0}
   #uzum-inv-modal .uz-tbl thead{display:none}
   #uzum-inv-modal .uz-tbl,#uzum-inv-modal .uz-tbl tbody,#uzum-inv-modal .uz-tbl tr,#uzum-inv-modal .uz-tbl td{display:block;width:100%}
   #uzum-inv-modal .uz-tbl tr{padding:10px 14px;border-top:1px solid var(--line)}
   #uzum-inv-modal .uz-tbl td{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:5px 0;border:0;text-align:right}
-  #uzum-inv-modal .uz-tbl td::before{content:attr(data-l);flex-shrink:0;font-size:11px;font-weight:800;text-transform:uppercase;color:var(--muted);text-align:left}
+  #uzum-inv-modal .uz-tbl td::before{content:attr(data-l);flex-shrink:0;font-size:10.5px;font-weight:800;text-transform:uppercase;color:var(--muted);text-align:left}
   #uzum-inv-modal .uz-tbl td:empty{display:none}
   #uzum-inv-modal .uz-hcard{flex-direction:column;align-items:stretch}
   #uzum-inv-modal .uz-acts .uz-btn{flex:1}
   #uzum-inv-modal .uz-setrow{flex-direction:column;align-items:flex-start}
+  #uzum-inv-modal .uz-setctl{width:100%;justify-content:flex-start}
+  #uzum-inv-modal .uz-setic{width:34px;height:34px;font-size:15px}
   #uzum-inv-modal .uz-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #uzum-inv-modal .uz-picker-list{grid-template-columns:minmax(0,1fr)}
 }
 `;
 
@@ -3005,14 +3709,17 @@
   }
 
   // ---------------------------------------------------------------- UI helpers
-  function tbl(heads, rows) {
+  function tbl(heads, rows, rowAttrs) {
     const head = heads.map(h => `<th>${escHtml(h)}</th>`).join('');
-    const body = rows.map(cells => `<tr>${cells.map((c, i) => `<td data-l="${escHtml(heads[i] || '')}">${c}</td>`).join('')}</tr>`).join('');
+    const body = rows.map((cells, rIdx) => {
+      const attr = rowAttrs && rowAttrs[rIdx] ? ' ' + rowAttrs[rIdx] : '';
+      return `<tr${attr}>${cells.map((c, i) => `<td data-l="${escHtml(heads[i] || '')}">${c}</td>`).join('')}</tr>`;
+    }).join('');
     return `<div class="uz-tw"><table class="uz-tbl"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
 
-  function sectionHtml(cls, title, cnt, units, body) {
-    return `<section class="uz-sec ${cls}"><div class="uz-sec-h"><span class="uz-sec-t">${escHtml(title)}</span><span class="uz-pill">${escHtml(t('pos', cnt))} · ${escHtml(units)}</span></div>${body}</section>`;
+  function sectionHtml(id, cls, title, cnt, units, body, extraHeaderHtml = '') {
+    return `<section id="${escHtml(id)}" class="uz-sec ${cls}"><div class="uz-sec-h"><span class="uz-sec-t">${escHtml(title)}</span><div class="uz-acts">${extraHeaderHtml}<span class="uz-pill">${escHtml(t('pos', cnt))} · ${escHtml(units)}</span></div></div>${body}</section>`;
   }
 
   function noneHtml(txt, ok) {
@@ -3048,13 +3755,39 @@
   }
 
   function closeModal() {
+    closeLightbox();
     const m = $('uzum-inv-modal');
     if (m) m.style.display = 'none';
   }
 
-  function productImgHtml(p) {
+  function productImgHtml(p, small = false) {
     if (!S.showImages || !p || !p.imageUrl) return '';
-    return `<img class="uz-pimg" src="${escHtml(p.imageUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`;
+    const title = escHtml(p.title || p.fullName || '');
+    const sub = escHtml(p.barcode || p.sku || p.id || '');
+    return `<img class="uz-pimg${small ? ' uz-pimg-sm' : ''}" src="${escHtml(p.imageUrl)}" data-zoom="${escHtml(p.imageUrl)}" data-zoom-t="${title}" data-zoom-s="${sub}" alt="" loading="lazy" referrerpolicy="no-referrer">`;
+  }
+
+  function shortageImgHtml(sh, loading = false) {
+    if (!S.showImages) return '<span class="uz-muted">—</span>';
+    if (sh.imageUrl) {
+      return productImgHtml({ imageUrl: sh.imageUrl, title: sh.title || '', sku: sh.sku || '' }, true);
+    }
+    if (loading) return `<div class="uz-pimg-skel"></div>`;
+    return `<div class="uz-pimg-ph" title="${escHtml(t('noProductTitle'))}">📦</div>`;
+  }
+
+  function shortageProductHtml(sh) {
+    const items = Array.isArray(sh.items) ? sh.items : [];
+    if (items.length > 1) {
+      return `<div class="uz-sh-prod uz-sh-multi">${items.map(it => {
+        const name = it.title || t('noProductTitle');
+        const sku = it.sku ? `SKU ${it.sku} · ${t('pcs', it.qty)}` : t('pcs', it.qty);
+        return `<div class="uz-sh-item"><div><b>${escHtml(cut(name, 80))}</b><br><small>${escHtml(sku)}</small></div></div>`;
+      }).join('')}</div>`;
+    }
+    const name = sh.title || (items[0] && items[0].title) || t('noProductTitle');
+    const sku = (items[0] && items[0].sku) || sh.sku || '';
+    return `<div class="uz-sh-prod"><b>${escHtml(cut(name, 110))}</b>${sku ? `<small>${escHtml(sku)}</small>` : ''}</div>`;
   }
 
   function productCardHtml(p, large) {
@@ -3090,17 +3823,27 @@
     return refs.length > 3 ? `${shown}<br><span class="uz-muted">+${refs.length - 3}</span>` : shown;
   }
 
-  function countUnlisted() {
-    let n = 0;
-    Object.values(state.acceptanceScans).forEach(c => { n += Object.keys(c).length; });
-    Object.values(state.wmsScans).forEach(c => { n += Object.keys(c).length; });
-    return n;
-  }
-
   function updateBadges() {
-    const b = $('u-badge-unl');
-    if (!b) return;
-    b.style.display = 'none';
+    const bh = $('u-badge-hist');
+    if (bh) {
+      const n = getHistoryList().length;
+      bh.textContent = String(n);
+      bh.style.display = n > 0 ? 'grid' : 'none';
+    }
+    const bu = $('u-badge-unl');
+    if (bu) bu.style.display = 'none';
+    const btn = $('uzum-inv-btn');
+    if (btn) {
+      let dot = btn.querySelector('.uz-btn-dot');
+      const running = timing.running && state.totalOrdersCount > 0;
+      if (running && !dot) {
+        dot = document.createElement('span');
+        dot.className = 'uz-btn-dot';
+        btn.appendChild(dot);
+      } else if (!running && dot) {
+        dot.remove();
+      }
+    }
   }
 
   function updateSidePvz() {
@@ -3110,7 +3853,7 @@
     if (b) b.textContent = state.dpKey || '—';
   }
 
-  // ---------------------------------------------------------------- setup (avtomatik)
+  // ---------------------------------------------------------------- setup
   function renderSetup() {
     if (!$('u-start-screen')) return;
     const ds = state.detectStatus;
@@ -3123,15 +3866,19 @@
     else setInfo('u-i-tg', t('tgOk'), 'ok');
 
     const map = {
-      idle: ['s-mut', t('detectIdle')],
-      busy: ['s-search', t('detecting')],
-      ok: ['s-ok', t('detectOk')],
-      fail: ['s-bad', t('detectFail')]
+      idle: ['s-mut', t('detectIdle'), ''],
+      busy: ['s-search', t('detecting'), '<span class="uz-spin"></span>'],
+      ok: ['s-ok', t('detectOk'), ''],
+      fail: ['s-bad', t('detectFail'), '']
     };
-    const [cls, txt] = map[ds] || map.idle;
+    let [cls, txt, ic] = map[ds] || map.idle;
+    if (ds === 'ok' && state.pvzSource === 'manual') txt = t('pvzSelected');
+    else if (ds === 'ok' && state.pvzSource === 'list') txt = t('pvzVerified');
     const st = $('u-detect-status');
     st.className = 'uz-dpst ' + cls;
-    st.textContent = txt;
+    st.innerHTML = `${ic}<span>${escHtml(txt)}</span>`;
+    const heroWrap = $('u-start-hero');
+    if (heroWrap) heroWrap.setAttribute('data-st', ds);
 
     const adm = $('u-admin');
     if (ds === 'fail') {
@@ -3146,6 +3893,27 @@
   }
 
   // ---------------------------------------------------------------- scan screen
+  function triggerScanFeedback(statusType) {
+    const card = document.querySelector('#u-scan-screen .uz-lastcard');
+    if (!card || !S.animations) return;
+    const flashMap = {
+      OK: ['rgba(16,185,129,.5)', 'rgba(16,185,129,.12)', false],
+      CELL: ['rgba(124,92,255,.55)', 'rgba(124,92,255,.12)', false],
+      ACCEPTANCE: ['rgba(6,182,212,.5)', 'rgba(6,182,212,.12)', false],
+      RETURN: ['rgba(167,139,250,.55)', 'rgba(167,139,250,.14)', false],
+      WMS: ['rgba(59,130,246,.5)', 'rgba(59,130,246,.12)', false],
+      FOREIGN: ['rgba(244,63,94,.6)', 'rgba(244,63,94,.14)', true],
+      INFO: ['rgba(245,158,11,.5)', 'rgba(245,158,11,.12)', false]
+    };
+    const cfg = flashMap[statusType];
+    if (!cfg) return;
+    card.style.setProperty('--flash-c', cfg[0]);
+    card.style.setProperty('--flash-bg', cfg[1]);
+    card.classList.remove('uz-flash', 'uz-shake');
+    void card.offsetWidth;
+    card.classList.add(cfg[2] ? 'uz-shake' : 'uz-flash');
+  }
+
   function renderCellItems() {
     const box = $('u-cell-items');
     if (!box) return;
@@ -3201,8 +3969,7 @@
     if (tot) tot.textContent = `${t('timeTotal')}: ${fmtDur(tm.totalMs)}`;
   }
 
-  // lastBarcode null bo'lsa (bekor qilish, xabar) tovar kartasi o'zgarmaydi
-  function updateScannerUI(lastBarcode, statusType, hintText, product) {
+  function updateScannerUI(lastBarcode, statusType, hintText, product, flash = false) {
     const cellEl = $('u-active-cell');
     if (!cellEl) return;
     cellEl.textContent = state.activeCell || t('cellPlaceholder');
@@ -3227,7 +3994,10 @@
     const hintCls = { OK: 's-ok', INFO: 's-warn', ACCEPTANCE: 's-acc', RETURN: 's-ret', FOREIGN: 's-bad', SEARCH: 's-search', CELL: 's-search', WMS: 's-info' };
     const hint = $('u-scan-hint');
     hint.className = 'uz-hint ' + (hintCls[statusType] || '');
-    hint.textContent = hintText || (state.activeCell ? t('hintScanItems') : t('hintNeedCell'));
+    const spin = statusType === 'SEARCH' ? '<span class="uz-spin"></span> ' : '';
+    hint.innerHTML = spin + escHtml(hintText || (state.activeCell ? t('hintScanItems') : t('hintNeedCell')));
+
+    if (flash && statusType) triggerScanFeedback(statusType);
 
     renderCellItems();
     updateTimerUI();
@@ -3235,6 +4005,11 @@
   }
 
   // ---------------------------------------------------------------- report screen
+  function filterRowsByQuery(list, q) {
+    if (!q) return list;
+    return list.filter(item => JSON.stringify(item).toLowerCase().includes(q));
+  }
+
   function renderReportScreen() {
     refreshLocale();
     const r = buildReport();
@@ -3243,15 +4018,19 @@
     const unlUnits = r.totalAcceptanceUnits + r.totalWmsUnits;
     const issues = r.pureShortages.length + r.mismatchedCells.length + unlCnt + r.canceledReturns.length + r.pureSurplus.length + partnerIssues.length;
 
+    const q = String(reportFilterText || '').trim().toLowerCase();
+    const secFilter = reportFilterSection || 'all';
+    const showSec = key => secFilter === 'all' || secFilter === key;
+
     const tiles = [
-      ['s-bad', t('tileShort'), r.pureShortages.length, `-${t('pcs', r.totalShortageUnits)}`, ''],
-      ['s-warn', t('tileMis'), r.mismatchedCells.length, t('pcs', r.totalMismatchUnits), ''],
-      ['s-acc', t('tileUnl'), unlCnt, t('pcs', unlUnits), ''],
-      ['s-ret', t('tileRet'), r.canceledReturns.length, t('pcs', r.totalReturnUnits), ''],
-      ['s-mut', t('tileSur'), r.pureSurplus.length, `+${t('pcs', r.totalSurplusUnits)}`, ''],
-      ['s-par', t('tilePartner'), partnerIssues.length, t('ofTotal', r.partnerOrders.length), '']
-    ].map(([c, label, n, u, go]) =>
-      `<div class="uz-tile ${c} ${go ? 'link' : ''}" ${go ? `data-go="${go}"` : ''}><div class="n">${n}</div><div class="t">${escHtml(label)}</div><div class="u">${escHtml(u)}</div></div>`
+      ['s-bad', t('tileShort'), r.pureShortages.length, `-${t('pcs', r.totalShortageUnits)}`, 'sec-short'],
+      ['s-warn', t('tileMis'), r.mismatchedCells.length, t('pcs', r.totalMismatchUnits), 'sec-mis'],
+      ['s-acc', t('tileUnl'), unlCnt, t('pcs', unlUnits), 'sec-acc'],
+      ['s-ret', t('tileRet'), r.canceledReturns.length, t('pcs', r.totalReturnUnits), 'sec-ret'],
+      ['s-mut', t('tileSur'), r.pureSurplus.length, `+${t('pcs', r.totalSurplusUnits)}`, 'sec-sur'],
+      ['s-par', t('tilePartner'), partnerIssues.length, t('ofTotal', r.partnerOrders.length), 'sec-partner']
+    ].map(([c, label, n, u, targetId], idx) =>
+      `<div class="uz-tile ${c}" style="animation-delay:${idx * 40}ms" data-scroll="${targetId}"><div class="n">${n}</div><div class="t">${escHtml(label)}</div><div class="u">${escHtml(u)}</div></div>`
     ).join('');
 
     let html = `<div class="uz-meta">
@@ -3262,79 +4041,165 @@
       ${timeMetaHtml()}
     </div>`;
     html += `<div class="uz-tiles">${tiles}</div>`;
+    html += `<div class="uz-rep-bar">
+      <input type="search" id="u-rep-search" class="uz-hsearch" placeholder="${escHtml(t('reportSearchPh'))}" value="${escHtml(reportFilterText)}">
+      <div class="uz-set-tabs" id="u-rep-tabs">
+        ${[
+          ['all', t('reportAll')],
+          ['short', t('tileShort')],
+          ['mis', t('tileMis')],
+          ['acc', t('unlAccCnt')],
+          ['ret', t('tileRet')],
+          ['partner', t('tilePartner')]
+        ].map(([k, lbl]) => `<button type="button" class="uz-stab${secFilter === k ? ' on' : ''}" data-rf="${k}">${escHtml(lbl)}</button>`).join('')}
+      </div>
+    </div>`;
 
-    html += sectionHtml('s-bad', t('secShort'), r.pureShortages.length, `-${t('pcs', r.totalShortageUnits)}`,
-      r.pureShortages.length === 0 ? noneHtml(t('noShort'), true) :
-      tbl([t('thPid'), t('thMissing'), t('thShelf'), t('thClient')], r.pureShortages.map(x => [
-        pidHtml(x),
-        `<span class="r uz-c s-bad">-${escHtml(t('pcs', x.missingCount))}</span>`,
-        escHtml(cellLabel(x.expectedCell)),
-        `${safeCustomerName(x.customer)} <span class="uz-muted">${escHtml(x.customer?.phone || '')}</span>`
-      ])));
+    const shortages = filterRowsByQuery(r.pureShortages, q);
+    const mismatched = filterRowsByQuery(r.mismatchedCells, q);
+    const returns = filterRowsByQuery(r.canceledReturns, q);
+    const acceptance = filterRowsByQuery(r.inAcceptance, q);
+    const wmsList = filterRowsByQuery(r.wmsUnlisted, q);
+    const surplus = filterRowsByQuery(r.pureSurplus, q);
+    const partners = filterRowsByQuery(r.partnerOrders, q);
 
-    html += sectionHtml('s-warn', t('secMis'), r.mismatchedCells.length, t('pcs', r.totalMismatchUnits),
-      r.mismatchedCells.length === 0 ? noneHtml(t('noMis'), true) :
-      tbl([t('thPid'), t('thQty'), t('thPlanCell'), t('thActualCell')], r.mismatchedCells.map(x => [
-        pidHtml(x),
-        `<span class="r">${escHtml(t('pcs', x.count))}</span>`,
-        `<span class="uz-c s-bad">${escHtml(cellLabel(x.expectedCell))}</span>`,
-        `<span class="uz-c s-ok">${escHtml(x.actualCell)}</span>`
-      ])));
+    if (showSec('short')) {
+      const shBadge = S.loadShortageDetails && r.pureShortages.some(x => !x.title || !x.imageUrl)
+        ? `<span id="u-sh-photo-st" class="uz-photo-st"><span class="uz-spin"></span> <span></span></span>`
+        : '';
+      html += sectionHtml('sec-short', 's-bad', t('secShort'), shortages.length, `-${t('pcs', r.totalShortageUnits)}`,
+        shortages.length === 0 ? noneHtml(t('noShort'), true) :
+        tbl([t('thPhoto'), t('thProduct'), t('thPid'), t('thMissing'), t('thShelf'), t('thClient')], shortages.map(x => {
+          const origIdx = r.pureShortages.indexOf(x);
+          const loading = S.loadShortageDetails && !x.imageUrl && Array.isArray(x.items) && x.items.some(it => it.sku && isRealLookupBarcode(it.sku) && !state.skuMissingCache.has(it.sku));
+          return [
+            `<div id="u-sh-img-${origIdx}">${shortageImgHtml(x, loading)}</div>`,
+            `<div id="u-sh-title-${origIdx}">${shortageProductHtml(x)}</div>`,
+            pidHtml(x),
+            `<span class="r uz-c s-bad">-${escHtml(t('pcs', x.missingCount))}</span>`,
+            `<span class="uz-mono">${escHtml(cellLabel(x.expectedCell))}</span>`,
+            `${safeCustomerName(x.customer)} <span class="uz-muted">${escHtml(x.customer?.phone || '')}</span>`
+          ];
+        })), shBadge);
+    }
 
-    html += sectionHtml('s-ret', t('secRet'), r.canceledReturns.length, t('pcs', r.totalReturnUnits),
-      r.canceledReturns.length === 0 ? noneHtml(t('noRet'), false) :
-      tbl([t('thBarcodeLoc'), t('thProduct'), t('thQty'), t('thFoundAt'), t('thRec')], r.canceledReturns.map(x => [
-        `<span class="uz-mono">${escHtml(x.code)}</span>`,
-        escHtml(x.title || t('noName')),
-        `<span class="r uz-c s-ret">+${escHtml(t('pcs', x.count))}</span>`,
-        escHtml(`${t('cellWord')} ${x.foundCell}`),
-        `<b>${escHtml(t('recRet'))}</b>`
-      ])));
+    if (showSec('mis')) {
+      html += sectionHtml('sec-mis', 's-warn', t('secMis'), mismatched.length, t('pcs', r.totalMismatchUnits),
+        mismatched.length === 0 ? noneHtml(t('noMis'), true) :
+        tbl([t('thPid'), t('thQty'), t('thPlanCell'), t('thActualCell')], mismatched.map(x => [
+          pidHtml(x),
+          `<span class="r">${escHtml(t('pcs', x.count))}</span>`,
+          `<span class="uz-c s-bad uz-mono">${escHtml(cellLabel(x.expectedCell))}</span>`,
+          `<span class="uz-c s-ok uz-mono">${escHtml(x.actualCell)}</span>`
+        ])));
+    }
 
-    html += sectionHtml('s-acc', t('unlAccSec'), r.inAcceptance.length, t('pcs', r.totalAcceptanceUnits),
-      r.inAcceptance.length === 0 ? noneHtml(t('noAcc'), true) :
-      tbl([t('thPhoto'), t('thBarcodeLoc'), t('thProduct'), t('thQty'), t('thFoundAt'), t('thStatus')], r.inAcceptance.map(x => [
-        productImgHtml({ imageUrl: x.imageUrl }) || '—',
-        `<span class="uz-mono">${escHtml(x.code)}</span>`,
-        escHtml(x.title || t('noName')),
-        `<span class="r uz-c s-acc">+${escHtml(t('pcs', x.count))}</span>`,
-        escHtml(`${t('cellWord')} ${x.foundCell}`),
-        escHtml(x.statusText || t('statusAcceptanceShort'))
-      ])));
+    if (showSec('ret')) {
+      html += sectionHtml('sec-ret', 's-ret', t('secRet'), returns.length, t('pcs', r.totalReturnUnits),
+        returns.length === 0 ? noneHtml(t('noRet'), false) :
+        tbl([t('thBarcodeLoc'), t('thProduct'), t('thQty'), t('thFoundAt'), t('thRec')], returns.map(x => [
+          `<span class="uz-mono">${escHtml(x.code)}</span>`,
+          escHtml(x.title || t('noName')),
+          `<span class="r uz-c s-ret">+${escHtml(t('pcs', x.count))}</span>`,
+          escHtml(`${t('cellWord')} ${x.foundCell}`),
+          `<b>${escHtml(t('recRet'))}</b>`
+        ])));
+    }
 
-    html += sectionHtml('s-info', t('unlWmsSec'), r.wmsUnlisted.length, t('pcs', r.totalWmsUnits),
-      r.wmsUnlisted.length === 0 ? noneHtml(t('noWms'), true) :
-      tbl([t('thPhoto'), t('thBarcodeLoc'), t('thProduct'), t('thFoundAt'), t('thWmsRef'), t('thQty'), t('thRec')], r.wmsUnlisted.map(x => [
-        productImgHtml({ imageUrl: x.imageUrl }) || '—',
-        `<span class="uz-mono">${escHtml(x.code)}</span>`,
-        escHtml(x.title || t('noName')),
-        escHtml(`${t('cellWord')} ${x.foundCell}`),
-        refsHtml(x.refs),
-        `<span class="r uz-c s-info">+${escHtml(t('pcs', x.count))}</span>`,
-        `<b>${escHtml(x.inList ? t('recWmsFull') : t('recWmsUnlisted'))}</b>`
-      ])));
+    if (showSec('acc')) {
+      html += sectionHtml('sec-acc', 's-acc', t('unlAccSec'), acceptance.length, t('pcs', r.totalAcceptanceUnits),
+        acceptance.length === 0 ? noneHtml(t('noAcc'), true) :
+        tbl([t('thPhoto'), t('thBarcodeLoc'), t('thProduct'), t('thQty'), t('thFoundAt'), t('thStatus')], acceptance.map(x => [
+          productImgHtml({ imageUrl: x.imageUrl, title: x.title, sku: x.code }, true) || '<div class="uz-pimg-ph">📦</div>',
+          `<span class="uz-mono">${escHtml(x.code)}</span>`,
+          escHtml(x.title || t('noName')),
+          `<span class="r uz-c s-acc">+${escHtml(t('pcs', x.count))}</span>`,
+          escHtml(`${t('cellWord')} ${x.foundCell}`),
+          escHtml(x.statusText || t('statusAcceptanceShort'))
+        ])));
 
-    html += sectionHtml('s-mut', t('secSur'), r.pureSurplus.length, `+${t('pcs', r.totalSurplusUnits)}`,
-      r.pureSurplus.length === 0 ? noneHtml(t('noSur'), false) :
-      tbl([t('thBarcode'), t('thProduct'), t('thExtra'), t('thFoundAt')], r.pureSurplus.map(x => [
-        `<span class="uz-mono">${escHtml(x.code)}</span>`,
-        escHtml(x.title || t('noName')),
-        `<span class="r uz-c s-bad">+${escHtml(t('pcs', x.qty))}</span>`,
-        escHtml(`${t('cellWord')} ${x.foundCell}`)
-      ])));
+      html += sectionHtml('sec-wms', 's-info', t('unlWmsSec'), wmsList.length, t('pcs', r.totalWmsUnits),
+        wmsList.length === 0 ? noneHtml(t('noWms'), true) :
+        tbl([t('thPhoto'), t('thBarcodeLoc'), t('thProduct'), t('thFoundAt'), t('thWmsRef'), t('thQty'), t('thRec')], wmsList.map(x => [
+          productImgHtml({ imageUrl: x.imageUrl, title: x.title, sku: x.code }, true) || '<div class="uz-pimg-ph">📦</div>',
+          `<span class="uz-mono">${escHtml(x.code)}</span>`,
+          escHtml(x.title || t('noName')),
+          escHtml(`${t('cellWord')} ${x.foundCell}`),
+          refsHtml(x.refs),
+          `<span class="r uz-c s-info">+${escHtml(t('pcs', x.count))}</span>`,
+          `<b>${escHtml(x.inList ? t('recWmsFull') : t('recWmsUnlisted'))}</b>`
+        ])));
+    }
 
-    html += sectionHtml('s-par', t('secPartner'), r.partnerOrders.length, t('pcs', r.totalPartnerUnits),
-      r.partnerOrders.length === 0 ? noneHtml(t('noPartner'), false) :
-      tbl([t('thPid'), t('thStatus'), t('thPlanFact'), t('thLocation'), t('thClient'), t('thRec')], r.partnerOrders.map(p => [
-        pidHtml(p),
-        `<span class="uz-st ${statusCls(p.status)}">${escHtml(statusText(p.status))}</span>`,
-        `<span class="uz-mono">${p.planQty} / ${p.factQty}</span>`,
-        escHtml(plainFound(p.found)),
-        `${safeCustomerName(p.customer)} <span class="uz-muted">${escHtml(p.customer?.phone || '')}</span>`,
-        escHtml(partnerAction(p.status))
-      ])));
+    if (showSec('all')) {
+      html += sectionHtml('sec-sur', 's-mut', t('secSur'), surplus.length, `+${t('pcs', r.totalSurplusUnits)}`,
+        surplus.length === 0 ? noneHtml(t('noSur'), false) :
+        tbl([t('thBarcode'), t('thProduct'), t('thExtra'), t('thFoundAt')], surplus.map(x => [
+          `<span class="uz-mono">${escHtml(x.code)}</span>`,
+          escHtml(x.title || t('noName')),
+          `<span class="r uz-c s-bad">+${escHtml(t('pcs', x.qty))}</span>`,
+          escHtml(`${t('cellWord')} ${x.foundCell}`)
+        ])));
+    }
 
-    $('u-report-screen').innerHTML = html;
+    if (showSec('partner')) {
+      html += sectionHtml('sec-partner', 's-par', t('secPartner'), partners.length, t('pcs', r.totalPartnerUnits),
+        partners.length === 0 ? noneHtml(t('noPartner'), false) :
+        tbl([t('thPid'), t('thStatus'), t('thPlanFact'), t('thLocation'), t('thClient'), t('thRec')], partners.map(p => [
+          pidHtml(p),
+          `<span class="uz-st ${statusCls(p.status)}">${escHtml(statusText(p.status))}</span>`,
+          `<span class="uz-mono">${p.planQty} / ${p.factQty}</span>`,
+          escHtml(plainFound(p.found)),
+          `${safeCustomerName(p.customer)} <span class="uz-muted">${escHtml(p.customer?.phone || '')}</span>`,
+          escHtml(partnerAction(p.status))
+        ])));
+    }
+
+    const root = $('u-report-screen');
+    root.innerHTML = html;
+
+    const sInput = $('u-rep-search');
+    if (sInput) {
+      sInput.oninput = e => {
+        const pos = e.target.selectionStart;
+        reportFilterText = e.target.value;
+        renderReportScreen();
+        const ni = $('u-rep-search');
+        if (ni) { ni.focus(); try { ni.setSelectionRange(pos, pos); } catch (err) {} }
+      };
+    }
+    root.querySelectorAll('[data-rf]').forEach(btn => {
+      btn.onclick = () => {
+        reportFilterSection = btn.getAttribute('data-rf');
+        renderReportScreen();
+      };
+    });
+
+    // Kamomad tovarlar nomi va fotosini jonli yuklash
+    if (S.loadShortageDetails && r.pureShortages.length > 0 && showSec('short')) {
+      enrichShortageProducts(r, {
+        liveOnly: true,
+        onRow: (sh, idx) => {
+          const imgEl = $(`u-sh-img-${idx}`);
+          const ttlEl = $(`u-sh-title-${idx}`);
+          if (imgEl) imgEl.innerHTML = shortageImgHtml(sh, false);
+          if (ttlEl) ttlEl.innerHTML = shortageProductHtml(sh);
+        },
+        onStatus: (done, total, finished) => {
+          const badge = $('u-sh-photo-st');
+          if (!badge) return;
+          if (finished) {
+            if (total === 0) { badge.remove(); return; }
+            badge.className = 'uz-photo-st ok';
+            badge.innerHTML = `✓ ${escHtml(t('photosReady'))}`;
+            setTimeout(() => { if (badge && badge.parentNode) badge.remove(); }, 2500);
+          } else {
+            badge.className = 'uz-photo-st';
+            badge.innerHTML = `<span class="uz-spin"></span> ${escHtml(t('loadingPhotos', done, total))}`;
+          }
+        }
+      });
+    }
   }
 
   function timeMetaHtml() {
@@ -3351,14 +4216,12 @@
     return items.map(([k, v]) => `<span class="uz-chip">${escHtml(k)} <b>${escHtml(v)}</b></span>`).join('');
   }
 
-  // ---------------------------------------------------------------- buyurtmasiz qabul sahifasi
+  // ---------------------------------------------------------------- product search screen
   function renderUnlistedScreen() {
-    // "Поиск товара" sahifasi: ro'yxatlar yo'q, faqat shtrixkod bo'yicha qidiruv
     const box = $('u-unlisted-body');
     if (box) box.innerHTML = '';
   }
 
-  // Qidiruv natijasi: tovar qayerda ekanini bitta qatorda ko'rsatadi
   function searchVerdictHtml(info) {
     let txt;
     let cls;
@@ -3369,12 +4232,11 @@
     return `<div class="uz-banner ${cls}"><span>${escHtml(txt)}</span></div>`;
   }
 
-  // Shtrixkod bo'yicha WMS qidiruvi (qo'lda)
   async function runManualSearch(q) {
     const box = $('u-srch-result');
     const code = String(q || '').trim();
     if (!code || !box) return;
-    box.innerHTML = `<div class="uz-none">${escHtml(t('msgSearching'))}</div>`;
+    box.innerHTML = `<div class="uz-none"><span class="uz-spin"></span> ${escHtml(t('msgSearching'))}</div>`;
     state.lookupCache.delete('wms:' + code);
     const info = await lookupWms(code);
     if (!info || info.failed || (!info.product && !info.delivered.length && !info.accepted.length)) {
@@ -3425,22 +4287,40 @@
             <div class="uz-chips">${chips}</div>
           </div>
           <div class="uz-acts">
-            <button type="button" class="uz-btn pri u-dl" data-id="${escHtml(item.id)}">${escHtml(t('btnXlsx'))}</button>
+            <button type="button" class="uz-btn pri u-dl" data-id="${escHtml(item.id)}">📤 ${escHtml(t('btnSendTg'))}</button>
             <button type="button" class="uz-btn danger u-del" data-id="${escHtml(item.id)}" title="${escHtml(t('deleteTitle'))}">✕</button>
           </div>
         </div>`;
     }).join('');
 
     box.querySelectorAll('.u-dl').forEach(b => {
-      b.onclick = () => {
+      b.onclick = async () => {
         const found = getHistoryList().find(x => x.id === b.getAttribute('data-id'));
         if (!found) return;
-        exportCleanXlsx(found.report, {
-          date: found.date, time: found.time, pvzName: found.pvzName, dpKey: found.dpKey,
-          auditor: found.auditor, totalOrders: found.stats?.totalOrders,
-          totalPlanUnits: found.stats?.totalPlanUnits, totalScanned: found.stats?.totalScanned,
-          timing: found.timing || null
-        });
+        const tgErr = checkTelegramConfigSync();
+        if (tgErr) {
+          showToast(tgErr, 'bad', 5000);
+          return;
+        }
+        b.disabled = true;
+        b.innerHTML = `<span class="uz-spin"></span> ${escHtml(t('btnSendingTg'))}`;
+        try {
+          const file = await buildCleanXlsxFileAsync(found.report, {
+            date: found.date, time: found.time, pvzName: found.pvzName, dpKey: found.dpKey,
+            auditor: found.auditor, totalOrders: found.stats?.totalOrders,
+            totalPlanUnits: found.stats?.totalPlanUnits, totalScanned: found.stats?.totalScanned,
+            timing: found.timing || null
+          });
+          const total = getTgChats().length;
+          const sent = await sendTelegramReport(file.blob, file.filename, buildTelegramText(found));
+          if (sent === total) showToast(t('toastTgOk', sent, total), 'ok', 4000);
+          else showToast(t('tgSentFail', sent, total), 'warn', 6000);
+        } catch (e) {
+          showToast((e && e.message) || String(e), 'bad', 5000);
+        } finally {
+          b.disabled = false;
+          b.innerHTML = `📤 ${escHtml(t('btnSendTg'))}`;
+        }
       };
     });
     box.querySelectorAll('.u-del').forEach(b => {
@@ -3448,87 +4328,278 @@
         if (!confirm(t('confirmDelete'))) return;
         const id = b.getAttribute('data-id');
         writeHistory(getHistoryList().filter(x => x.id !== id));
+        updateBadges();
         renderHistoryScreen($('u-hist-search').value);
       };
     });
   }
 
-  // ---------------------------------------------------------------- settings
-  function setRow(title, desc, control) {
-    return `<div class="uz-setrow"><div class="uz-setinfo"><b>${escHtml(title)}</b><span class="uz-muted">${escHtml(desc)}</span></div><div class="uz-setctl">${control}</div></div>`;
+  // ---------------------------------------------------------------- settings (Enhanced v2.3)
+  function setRow(title, desc, control, badge = '', icon = '') {
+    const bHtml = badge ? `<span class="uz-tag s-warn">${escHtml(badge)}</span>` : '';
+    const icHtml = icon ? `<span class="uz-setic" aria-hidden="true">${icon}</span>` : '';
+    return `<div class="uz-setrow"><div class="uz-setlead">${icHtml}<div class="uz-setinfo"><b>${escHtml(title)}${bHtml}</b><span class="uz-muted">${escHtml(desc)}</span></div></div><div class="uz-setctl">${control}</div></div>`;
   }
 
   function toggleCtl(key, on) {
-    return `<button type="button" class="uz-toggle ${on ? 'on' : ''}" data-set="${key}" data-type="bool" aria-pressed="${!!on}"><span class="uz-toggle-k"></span><span>${escHtml(on ? t('setOn') : t('setOff'))}</span></button>`;
+    return `<button type="button" class="uz-toggle ${on ? 'on' : ''}" data-set="${key}" data-type="bool" aria-pressed="${!!on}"><span class="uz-toggle-track"><span class="uz-toggle-k"></span></span><span>${escHtml(on ? t('setOn') : t('setOff'))}</span></button>`;
   }
 
   function numCtl(key, val, min, max) {
     return `<input type="number" class="uz-in uz-in-sm" data-set="${key}" data-type="num" min="${min}" max="${max}" value="${val}">`;
   }
 
-  function selCtl(key, opts, cur) {
-    return `<select class="uz-in uz-in-sm" data-set="${key}" data-type="enum">${opts.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${escHtml(l)}</option>`).join('')}</select>`;
+  function segCtl(key, opts, cur) {
+    return `<div class="uz-seg">${opts.map(([v, l]) => `<button type="button" class="${cur === v ? 'on' : ''}" data-set="${key}" data-type="seg" data-val="${escHtml(v)}">${escHtml(l)}</button>`).join('')}</div>`;
   }
 
   function renderSettingsScreen() {
     refreshLocale();
     const root = $('u-settings-screen');
     if (!root) return;
-    const grp = (title, rows) => `<div class="uz-grp">${escHtml(title)}</div><div class="uz-card uz-setcard">${rows.join('')}</div>`;
-    root.innerHTML = [
-      grp(t('gScanner'), [
-        setRow(t('setSound'), t('setSoundD'), toggleCtl('sound', S.sound)),
-        setRow(t('setVolume'), t('setVolumeD'), `<div class="uz-range-w"><input type="range" class="uz-range" data-set="volume" data-type="range" min="0" max="100" value="${S.volume}"><b id="u-vol-lbl">${S.volume}%</b></div>`),
-        setRow(t('setFocus'), t('setFocusD'), toggleCtl('autoFocus', S.autoFocus)),
-        setRow(t('setHot'), t('setHotD'), toggleCtl('hotkeys', S.hotkeys))
-      ]),
-      grp(t('gWms'), [
-        setRow(t('setLookup'), t('setLookupD'), toggleCtl('autoLookup', S.autoLookup)),
-        setRow(t('setImages'), t('setImagesD'), toggleCtl('showImages', S.showImages))
-      ]),
-      grp(t('gReport'), [
-        setRow(t('setTgTok'), t('setTgTokD'), `<input type="text" class="uz-in uz-in-wide" data-set="tgToken" data-type="str" autocomplete="off" spellcheck="false" placeholder="${escHtml(TG_BOT_PREFIX)}..." value="${escHtml(S.tgToken)}">`),
-        setRow(t('setAutoDl'), t('setAutoDlD'), toggleCtl('autoDownload', S.autoDownload)),
-        setRow(t('setHistLimit'), t('setHistLimitD'), numCtl('historyLimit', S.historyLimit, 20, 300))
-      ]),
-      grp(t('gView'), [
-        setRow(t('setLang'), t('setLangD'), selCtl('lang', [['auto', t('langAuto')], ['ru', 'Русский'], ['uz', "O'zbekcha"]], S.lang)),
-        setRow(t('setFont'), t('setFontD'), selCtl('fontSize', [['normal', t('fontNormal')], ['large', t('fontLarge')]], S.fontSize)),
-        setRow(t('setCompact'), t('setCompactD'), toggleCtl('compact', S.compact))
-      ]),
-      grp(t('gSystem'), [
-        setRow(t('setIdle'), t('setIdleD'), numCtl('idleMinutes', S.idleMinutes, 1, 10)),
-        setRow(t('setConfirm'), t('setConfirmD'), toggleCtl('confirmReset', S.confirmReset)),
-        setRow(t('setVersion'), t('setVersionD'), `<b class="uz-mono">v${VERSION}</b>`)
-      ]),
-      `<div class="uz-setfoot"><span class="uz-muted" id="u-set-msg"></span><div class="uz-acts">
-        <button type="button" class="uz-btn danger" id="u-set-clear">${escHtml(t('setClear'))}</button>
-        <button type="button" class="uz-btn ghost" id="u-set-reset">${escHtml(t('setReset'))}</button>
-      </div></div>`
-    ].join('');
 
+    const tok = getTgToken();
+    const tokCls = !tok ? 's-bad' : (TG_TOKEN_RE.test(tok) ? 's-ok' : 's-bad');
+    const tokLbl = !tok ? t('tgMissing') : (TG_TOKEN_RE.test(tok) ? t('tgOk') : t('tgBad'));
+    const histCount = getHistoryList().length;
+    const histPct = Math.min(100, Math.round((histCount / Math.max(1, S.historyLimit)) * 100));
+    const kb = historySizeKb();
+
+    const groups = [
+      {
+        id: 'scanner',
+        icon: '🔫',
+        title: t('gScanner'),
+        rows: [
+          { text: t('setSound') + ' ' + t('setSoundD'), html: setRow(t('setSound'), t('setSoundD'), toggleCtl('sound', S.sound), '', '🔊') },
+          { text: t('setVolume') + ' ' + t('setVolumeD'), html: setRow(t('setVolume'), t('setVolumeD'), `<div class="uz-range-w"><input type="range" class="uz-range" data-set="volume" data-type="range" min="0" max="100" value="${S.volume}"><b id="u-vol-lbl" class="uz-mono">${S.volume}%</b></div>`, '', '🎚️') },
+          {
+            text: t('setSoundTest') + ' ' + t('setSoundTestD'),
+            html: setRow(t('setSoundTest'), t('setSoundTestD'), `<div class="uz-acts">
+              <button type="button" class="uz-btn sm" data-snd="ok">${escHtml(t('sndOk'))}</button>
+              <button type="button" class="uz-btn sm" data-snd="cell">${escHtml(t('sndCell'))}</button>
+              <button type="button" class="uz-btn sm" data-snd="acc">${escHtml(t('sndAcc'))}</button>
+              <button type="button" class="uz-btn sm" data-snd="ret">${escHtml(t('sndRet'))}</button>
+              <button type="button" class="uz-btn sm danger" data-snd="err">${escHtml(t('sndErr'))}</button>
+            </div>`, '', '🎵')
+          },
+          { text: t('setFocus') + ' ' + t('setFocusD'), html: setRow(t('setFocus'), t('setFocusD'), toggleCtl('autoFocus', S.autoFocus), '', '🎯') },
+          { text: t('setHot') + ' ' + t('setHotD'), html: setRow(t('setHot'), t('setHotD'), toggleCtl('hotkeys', S.hotkeys), '', '⌨️') }
+        ]
+      },
+      {
+        id: 'wms',
+        icon: '🔎',
+        title: t('gWms'),
+        rows: [
+          { text: t('setLookup') + ' ' + t('setLookupD'), html: setRow(t('setLookup'), t('setLookupD'), toggleCtl('autoLookup', S.autoLookup), '', '🧭') },
+          { text: t('setImages') + ' ' + t('setImagesD'), html: setRow(t('setImages'), t('setImagesD'), toggleCtl('showImages', S.showImages), '', '🖼️') },
+          { text: t('setShortDetails') + ' ' + t('setShortDetailsD'), html: setRow(t('setShortDetails'), t('setShortDetailsD'), toggleCtl('loadShortageDetails', S.loadShortageDetails), '', '📦') }
+        ]
+      },
+      {
+        id: 'report',
+        icon: '📤',
+        title: t('gReport'),
+        rows: [
+          {
+            text: t('setTgTok') + ' ' + t('setTgTokD') + ' telegram token',
+            html: setRow(t('setTgTok'), t('setTgTokD'), `<div class="uz-tg-row">
+              <span class="uz-tg-st ${tokCls}">${escHtml(tokLbl)}</span>
+              <input type="${tgTokenVisible ? 'text' : 'password'}" class="uz-in uz-in-wide" data-set="tgToken" data-type="str" autocomplete="off" spellcheck="false" placeholder="${escHtml(TG_BOT_PREFIX)}..." value="${escHtml(S.tgToken)}">
+              <button type="button" class="uz-btn sm" id="u-tg-eye" title="${escHtml(tgTokenVisible ? t('setHide') : t('setShow'))}">${tgTokenVisible ? '🙈' : '👁'}</button>
+              <button type="button" class="uz-btn sm pri" id="u-tg-check">${escHtml(t('setTgVerify'))}</button>
+              ${tgBotCheckState ? `<span class="uz-tg-st ${tgBotCheckState.ok ? 's-ok' : 's-bad'}">${escHtml(tgBotCheckState.text)}</span>` : ''}
+            </div>`, t('setRequired'), '🤖')
+          },
+          { text: t('setAutoDl') + ' ' + t('setAutoDlD'), html: setRow(t('setAutoDl'), t('setAutoDlD'), toggleCtl('autoDownload', S.autoDownload), '', '⬇️') },
+          { text: t('setHistLimit') + ' ' + t('setHistLimitD'), html: setRow(t('setHistLimit'), t('setHistLimitD'), numCtl('historyLimit', S.historyLimit, 20, 300), '', '🗂️') },
+          {
+            text: t('setHistUsage') + ' memory storage',
+            html: setRow(t('setHistUsage'), t('setHistUsageD', histCount, S.historyLimit, kb), `<div class="uz-usage"><div class="uz-meter"><div style="width:${histPct}%;animation:none"></div></div></div>`, '', '💾')
+          }
+        ]
+      },
+      {
+        id: 'view',
+        icon: '🎨',
+        title: t('gView'),
+        rows: [
+          { text: t('setTheme') + ' ' + t('setThemeD'), html: setRow(t('setTheme'), t('setThemeD'), segCtl('theme', [['dark', '🌙 ' + t('themeDark')], ['light', '☀️ ' + t('themeLight')]], S.theme), '', '🌓') },
+          { text: t('setLang') + ' ' + t('setLangD'), html: setRow(t('setLang'), t('setLangD'), segCtl('lang', [['auto', t('langAuto')], ['ru', 'Русский'], ['uz', "O'zbekcha"]], S.lang), '', '🌐') },
+          { text: t('setFont') + ' ' + t('setFontD'), html: setRow(t('setFont'), t('setFontD'), segCtl('fontSize', [['normal', t('fontNormal')], ['large', t('fontLarge')]], S.fontSize), '', '🔤') },
+          { text: t('setCompact') + ' ' + t('setCompactD'), html: setRow(t('setCompact'), t('setCompactD'), toggleCtl('compact', S.compact), '', '📐') },
+          { text: t('setAnim') + ' ' + t('setAnimD'), html: setRow(t('setAnim'), t('setAnimD'), toggleCtl('animations', S.animations), '', '✨') }
+        ]
+      },
+      {
+        id: 'system',
+        icon: '⚙️',
+        title: t('gSystem'),
+        rows: [
+          { text: t('setIdle') + ' ' + t('setIdleD'), html: setRow(t('setIdle'), t('setIdleD'), numCtl('idleMinutes', S.idleMinutes, 1, 10), '', '⏱️') },
+          { text: t('setConfirm') + ' ' + t('setConfirmD'), html: setRow(t('setConfirm'), t('setConfirmD'), toggleCtl('confirmReset', S.confirmReset), '', '🛡️') },
+          {
+            text: t('setShortcuts') + ' enter ctrl+z esc',
+            html: setRow(t('setShortcuts'), t('setShortcutsD'), `<div class="uz-chips" style="margin:0">
+              <span class="uz-tc"><span class="uz-kbd">Enter</span> ${escHtml(t('scEnter'))}</span>
+              <span class="uz-tc"><span class="uz-kbd">Ctrl+Z</span> ${escHtml(t('scUndo'))}</span>
+              <span class="uz-tc"><span class="uz-kbd">Esc</span> ${escHtml(t('scEsc'))}</span>
+            </div>`, '', '⚡')
+          },
+          {
+            text: t('setExportCfg') + ' ' + t('setImportCfg') + ' ' + t('setExportHist'),
+            html: setRow('JSON', `${t('setExportCfg')} / ${t('setImportCfg')}`, `<div class="uz-acts">
+              <button type="button" class="uz-btn sm" id="u-cfg-exp">${escHtml(t('setExportCfg'))}</button>
+              <button type="button" class="uz-btn sm" id="u-cfg-imp">${escHtml(t('setImportCfg'))}</button>
+              <button type="button" class="uz-btn sm" id="u-hist-exp">${escHtml(t('setExportHist'))}</button>
+              <input type="file" id="u-cfg-file" accept=".json,application/json" style="display:none">
+            </div>`, '', '🔁')
+          },
+          { text: t('setVersion') + ' ' + t('setVersionD'), html: setRow(t('setVersion'), t('setVersionD'), `<span class="uz-tag s-search uz-mono">v${VERSION}</span>`, '', '🏷️') }
+        ]
+      }
+    ];
+
+    const sq = String(settingsQuery || '').trim().toLowerCase();
+    const tabs = [['all', t('gAll')], ...groups.map(g => [g.id, `${g.icon} ${g.title}`])];
+    const bodyHtml = groups.map(g => {
+      if (settingsTab !== 'all' && settingsTab !== g.id) return '';
+      const matched = sq ? g.rows.filter(r => (r.text + ' ' + g.title).toLowerCase().includes(sq)) : g.rows;
+      if (!matched.length) return '';
+      return `<div class="uz-grp"><span>${g.icon}</span><span>${escHtml(g.title)}</span></div><div class="uz-card uz-setcard">${matched.map(r => r.html).join('')}</div>`;
+    }).join('');
+
+    root.innerHTML = `
+      <div class="uz-set-top">
+        <input type="search" id="u-set-search" class="uz-hsearch" placeholder="${escHtml(t('setSearchPh'))}" value="${escHtml(settingsQuery)}">
+        <div class="uz-set-tabs">${tabs.map(([id, lbl]) => `<button type="button" class="uz-stab${settingsTab === id ? ' on' : ''}" data-stab="${id}">${escHtml(lbl)}</button>`).join('')}</div>
+      </div>
+      ${bodyHtml || `<div class="uz-empty">${escHtml(t('setNoMatch'))}</div>`}
+      <div class="uz-setfoot">
+        <span class="uz-muted" id="u-set-msg"></span>
+        <div class="uz-acts">
+          <button type="button" class="uz-btn danger sm" id="u-set-clear">${escHtml(t('setClear'))}</button>
+          <button type="button" class="uz-btn ghost sm" id="u-set-reset">${escHtml(t('setReset'))}</button>
+        </div>
+      </div>
+    `;
+
+    const sInp = $('u-set-search');
+    if (sInp) {
+      sInp.oninput = e => {
+        const pos = e.target.selectionStart;
+        settingsQuery = e.target.value;
+        renderSettingsScreen();
+        const ni = $('u-set-search');
+        if (ni) { ni.focus(); try { ni.setSelectionRange(pos, pos); } catch (err) {} }
+      };
+    }
+    root.querySelectorAll('[data-stab]').forEach(b => {
+      b.onclick = () => {
+        settingsTab = b.getAttribute('data-stab');
+        renderSettingsScreen();
+      };
+    });
     root.querySelectorAll('[data-set]').forEach(el => {
       const key = el.getAttribute('data-set');
       const type = el.getAttribute('data-type');
       if (type === 'bool') {
         el.onclick = () => { setSetting(key, !el.classList.contains('on')); afterSettingsChange(); };
+      } else if (type === 'seg') {
+        el.onclick = () => { setSetting(key, el.getAttribute('data-val')); afterSettingsChange(); };
       } else if (type === 'range') {
         el.oninput = () => {
           setSetting(key, el.value);
           const l = $('u-vol-lbl');
           if (l) l.textContent = S.volume + '%';
         };
+      } else if (key === 'tgToken') {
+        el.oninput = () => {
+          setSetting('tgToken', el.value);
+          const stEl = el.parentElement && el.parentElement.querySelector('.uz-tg-st');
+          if (stEl) {
+            const tok = getTgToken();
+            stEl.className = 'uz-tg-st ' + (!tok ? 's-bad' : (TG_TOKEN_RE.test(tok) ? 's-ok' : 's-bad'));
+            stEl.textContent = !tok ? t('tgMissing') : (TG_TOKEN_RE.test(tok) ? t('tgOk') : t('tgBad'));
+          }
+        };
       } else {
         el.onchange = () => { setSetting(key, el.value); afterSettingsChange(); };
       }
     });
+    root.querySelectorAll('[data-snd]').forEach(b => {
+      b.onclick = () => {
+        const kind = b.getAttribute('data-snd');
+        if (kind === 'ok') soundOk(true);
+        else if (kind === 'cell') soundCell(true);
+        else if (kind === 'acc') soundAcceptance(true);
+        else if (kind === 'ret') soundReturn(true);
+        else soundSurplus(true);
+      };
+    });
+    const eye = $('u-tg-eye');
+    if (eye) eye.onclick = () => { tgTokenVisible = !tgTokenVisible; renderSettingsScreen(); };
+    const chk = $('u-tg-check');
+    if (chk) {
+      chk.onclick = async () => {
+        chk.disabled = true;
+        chk.innerHTML = `<span class="uz-spin"></span> ${escHtml(t('setTgVerifying'))}`;
+        const res = await verifyTelegramBot();
+        tgBotCheckState = res.ok
+          ? { ok: true, text: t('setTgVerified', res.username) }
+          : { ok: false, text: res.error };
+        renderSettingsScreen();
+        showToast(tgBotCheckState.text, res.ok ? 'ok' : 'bad');
+      };
+    }
+    const cfgExp = $('u-cfg-exp');
+    if (cfgExp) {
+      cfgExp.onclick = () => {
+        const copy = { ...getSettings() };
+        downloadBlob(new Blob([JSON.stringify(copy, null, 2)], { type: 'application/json' }), `uzum-revizor-settings-v${VERSION}.json`);
+        showToast(t('setCfgExported'), 'ok');
+      };
+    }
+    const cfgImp = $('u-cfg-imp');
+    const cfgFile = $('u-cfg-file');
+    if (cfgImp && cfgFile) {
+      cfgImp.onclick = () => cfgFile.click();
+      cfgFile.onchange = async () => {
+        const f = cfgFile.files && cfgFile.files[0];
+        if (!f) return;
+        try {
+          const parsed = JSON.parse(await f.text());
+          if (!parsed || typeof parsed !== 'object') throw new Error('bad');
+          Object.keys(SETTINGS_META).forEach(k => {
+            if (parsed[k] !== undefined) setSetting(k, parsed[k]);
+          });
+          if (parsed.tgToken !== undefined) tgBotCheckState = null;
+          afterSettingsChange();
+          showToast(t('setCfgImported'), 'ok');
+        } catch (e) {
+          showToast(t('setCfgBad'), 'bad');
+        }
+        cfgFile.value = '';
+      };
+    }
+    const histExp = $('u-hist-exp');
+    if (histExp) {
+      histExp.onclick = () => {
+        const data = JSON.stringify(getHistoryList(), null, 2);
+        downloadBlob(new Blob([data], { type: 'application/json' }), `uzum-revizor-history-${new Date().toISOString().slice(0, 10)}.json`);
+        showToast(t('setHistExported'), 'ok');
+      };
+    }
     $('u-set-clear').onclick = () => {
       if (!confirm(t('setClearAsk'))) return;
       writeHistory([]);
+      updateBadges();
       renderSettingsScreen();
       flashSettingsMsg(t('setClearOk'));
     };
     $('u-set-reset').onclick = () => {
+      if (!confirm(t('setResetAsk'))) return;
       const savedTok = S.tgToken;
       try { localStorage.removeItem(SETTINGS_KEY); } catch (e) {}
       setSetting('tgToken', savedTok);
@@ -3542,7 +4613,10 @@
     applyStaticTexts();
     updateSidePvz();
     updatePageHead(state.screen);
-    renderSettingsScreen();
+    if (state.screen === 'settings') renderSettingsScreen();
+    else if (state.screen === 'report') renderReportScreen();
+    else if (state.screen === 'history') renderHistoryScreen($('u-hist-search')?.value || '');
+    else if (state.screen === 'start') renderSetup();
     flashSettingsMsg(t('setSaved'));
   }
 
@@ -3551,10 +4625,10 @@
     if (!el) return;
     el.textContent = text;
     clearTimeout(flashSettingsMsg._t);
-    flashSettingsMsg._t = setTimeout(() => { if (el) el.textContent = ''; }, 2000);
+    flashSettingsMsg._t = setTimeout(() => { if (el) el.textContent = ''; }, 2200);
   }
 
-  // ---------------------------------------------------------------- modal
+  // ---------------------------------------------------------------- modal & navigation
   function ensureModal() {
     ensureStyle();
     if ($('uzum-inv-modal')) return;
@@ -3573,8 +4647,8 @@
           </div>
           <nav class="uz-nav">
             <button type="button" class="uz-navbtn active" id="u-tab-new"><span class="uz-navic">＋</span><span id="u-tab-new-t"></span></button>
-            <button type="button" class="uz-navbtn" id="u-tab-unlisted"><span class="uz-navic">◈</span><span id="u-tab-unlisted-t"></span><span class="uz-badge" id="u-badge-unl" style="display:none">0</span></button>
-            <button type="button" class="uz-navbtn" id="u-tab-history"><span class="uz-navic">▤</span><span id="u-tab-history-t"></span></button>
+            <button type="button" class="uz-navbtn" id="u-tab-unlisted"><span class="uz-navic">⌕</span><span id="u-tab-unlisted-t"></span><span class="uz-badge" id="u-badge-unl" style="display:none">0</span></button>
+            <button type="button" class="uz-navbtn" id="u-tab-history"><span class="uz-navic">◫</span><span id="u-tab-history-t"></span><span class="uz-badge" id="u-badge-hist" style="display:none">0</span></button>
           </nav>
           <div class="uz-pvzcard">
             <span class="uz-lbl" id="u-side-lbl"></span>
@@ -3583,6 +4657,10 @@
             <small id="u-side-dp">—</small>
           </div>
           <nav class="uz-navbottom">
+            <div class="uz-quickrow">
+              <button type="button" class="uz-qbtn" id="u-q-theme" title="Theme">🌙</button>
+              <button type="button" class="uz-qbtn" id="u-q-lang" title="Language">RU/UZ</button>
+            </div>
             <button type="button" class="uz-navbtn" id="u-tab-settings"><span class="uz-navic">⚙</span><span id="u-tab-settings-t"></span></button>
           </nav>
         </aside>
@@ -3606,7 +4684,7 @@
           <div class="uz-body">
             <section id="u-start-screen" class="uz-setup" style="display:none">
               <div class="uz-card">
-                <div class="uz-hero" aria-hidden="true">📦</div>
+                <div class="uz-hero-wrap" id="u-start-hero" data-st="idle"><div class="uz-hero" aria-hidden="true">📦</div></div>
                 <div class="uz-infos">
                   <div class="uz-info" id="u-i-pvz"><span class="uz-lbl" id="u-li-pvz"></span><b>—</b></div>
                   <div class="uz-info" id="u-i-dp"><span class="uz-lbl" id="u-li-dp"></span><b>—</b></div>
@@ -3617,9 +4695,15 @@
                 <div id="u-admin" class="uz-admin" style="display:none"></div>
                 <div class="uz-setup-acts">
                   <button type="button" id="u-detect-btn" class="uz-btn ghost"></button>
+                  <button type="button" id="u-pick-btn" class="uz-btn"></button>
                   <button type="button" id="u-load-btn" class="uz-btn pri big" disabled></button>
                 </div>
                 <div id="u-progress" class="uz-prog"></div>
+                <section id="u-pvz-picker" class="uz-picker" style="display:none">
+                  <div class="uz-picker-h"><span class="uz-lbl" id="u-picker-title"></span><button type="button" class="uz-x" id="u-picker-close">✕</button></div>
+                  <input type="search" id="u-picker-q" class="uz-scan" autocomplete="off" spellcheck="false">
+                  <div id="u-picker-list" class="uz-picker-list"></div>
+                </section>
               </div>
             </section>
 
@@ -3642,7 +4726,7 @@
               </div>
               <div class="uz-work">
                 <div class="uz-cellcard">
-                  <span class="uz-lbl" id="u-lbl-cell"></span>
+                  <span class="uz-lbl"><span class="dot"></span><span id="u-lbl-cell"></span></span>
                   <div id="u-active-cell" class="uz-cell empty"></div>
                 </div>
                 <div class="uz-card uz-lastcard">
@@ -3653,7 +4737,10 @@
                 </div>
               </div>
               <div class="uz-scanrow">
-                <input type="text" id="u-barcode-input" class="uz-scan" autocomplete="off" spellcheck="false">
+                <div class="uz-scanwrap">
+                  <svg class="uz-scanic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8v8M10.5 8v8M14 8v8M17 8v8"/></svg>
+                  <input type="text" id="u-barcode-input" class="uz-scan" autocomplete="off" spellcheck="false">
+                </div>
                 <button type="button" id="u-undo-btn" class="uz-btn"></button>
               </div>
               <div class="uz-listh"><span id="u-lbl-cell-items"></span></div>
@@ -3687,13 +4774,31 @@
     `;
     document.body.appendChild(modal);
 
-    // Ish vaqti faollik orqali hisoblanadi
     modal.addEventListener('keydown', () => markActivity(), true);
     modal.addEventListener('pointerdown', () => markActivity(), true);
-    // data-go ko'rsatkichlari (hisobotdagi plitkalar, banner)
     modal.addEventListener('click', e => {
+      if (e.target === modal) { closeModal(); return; }
+      const zoomEl = e.target.closest && e.target.closest('[data-zoom]');
+      if (zoomEl) {
+        openLightbox(zoomEl.getAttribute('data-zoom'), zoomEl.getAttribute('data-zoom-t'), zoomEl.getAttribute('data-zoom-s'));
+        return;
+      }
+      const sc = e.target.closest && e.target.closest('[data-scroll]');
+      if (sc) {
+        const target = $(sc.getAttribute('data-scroll'));
+        if (target) {
+          target.scrollIntoView({ behavior: S.animations ? 'smooth' : 'auto', block: 'start' });
+          target.classList.remove('uz-hl');
+          void target.offsetWidth;
+          target.classList.add('uz-hl');
+        }
+        return;
+      }
       const go = e.target.closest && e.target.closest('[data-go]');
-      if (go) showScreen(go.getAttribute('data-go'));
+      if (go) { showScreen(go.getAttribute('data-go')); return; }
+      if (S.autoFocus && isScanningActive() && !e.target.closest('button,input,select,textarea,a,[data-zoom]')) {
+        setTimeout(focusScanInput, 10);
+      }
     });
 
     $('u-close').onclick = closeModal;
@@ -3701,38 +4806,49 @@
     $('u-tab-unlisted').onclick = () => showScreen('unlisted');
     $('u-tab-history').onclick = () => showScreen('history');
     $('u-tab-settings').onclick = () => showScreen('settings');
+    $('u-q-theme').onclick = () => {
+      setSetting('theme', S.theme === 'dark' ? 'light' : 'dark');
+      afterSettingsChange();
+    };
+    $('u-q-lang').onclick = () => {
+      const next = LANG === 'ru' ? 'uz' : 'ru';
+      setSetting('lang', next);
+      afterSettingsChange();
+    };
     $('u-hist-search').oninput = e => renderHistoryScreen(e.target.value);
     $('u-detect-btn').onclick = () => runAutoDetect();
+    $('u-pick-btn').onclick = togglePvzPicker;
+    $('u-picker-close').onclick = closePvzPicker;
+    $('u-picker-q').oninput = e => renderPvzPicker(e.target.value);
     $('u-load-btn').onclick = onLoadClick;
     $('u-undo-btn').onclick = () => { undoLastScan(); focusScanInput(); };
     $('u-srch-btn').onclick = () => runManualSearch($('u-srch-input').value);
     $('u-srch-input').addEventListener('keydown', e => {
-      if (e.key === 'Enter') { e.preventDefault(); runManualSearch(e.target.value); }
-    });
-
-    const scanInp = $('u-barcode-input');
-    scanInp.addEventListener('keydown', e => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        const code = scanInp.value.trim();
-        scanInp.value = '';
-        if (code) enqueueScan(code);
+        runManualSearch($('u-srch-input').value);
       }
     });
-    scanInp.addEventListener('blur', () => {
-      setTimeout(() => {
-        if (S.autoFocus && isScanningActive() && !isTypingElsewhere()) focusScanInput();
-      }, 60);
+    $('u-barcode-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const inp = $('u-barcode-input');
+        const val = inp.value;
+        inp.value = '';
+        if (val.trim()) enqueueScan(val);
+      }
     });
-    $('u-scan-screen').addEventListener('click', e => {
-      if (!e.target.closest('button,input')) focusScanInput();
-    });
+
+    applyStaticTexts();
     applyModalClasses();
+    updateBadges();
   }
 
   function applyStaticTexts() {
     const set = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
+    const ph = (id, txt) => { const el = $(id); if (el) el.placeholder = txt; };
     set('u-app-name', t('appName'));
+    set('u-btn-label', t('appName'));
     set('u-tab-new-t', t('navNew'));
     set('u-tab-unlisted-t', t('navUnl'));
     set('u-tab-history-t', t('navHist'));
@@ -3747,64 +4863,63 @@
     set('u-li-orders', t('infoOrders'));
     set('u-li-tg', t('infoTg'));
     set('u-detect-btn', t('detectBtn'));
-    set('u-load-btn', state.loading ? t('loadingBtn') : t('loadBtn'));
+    set('u-pick-btn', t('pvzPickBtn'));
+    if (!state.loading) set('u-load-btn', t('loadBtn'));
+    set('u-picker-title', t('pvzPickTitle'));
+    ph('u-picker-q', t('pvzSearchPh'));
     set('u-lbl-stat-orders', t('statOrders'));
     set('u-lbl-stat-plan', t('statPlan'));
     set('u-lbl-stat-scanned', t('statScanned'));
     set('u-lbl-timer', t('timerLabel'));
     set('u-lbl-cell', t('cellActive'));
     set('u-lbl-last', t('lastBarcode'));
-    set('u-undo-btn', t('undo'));
+    ph('u-barcode-input', t('scanPlaceholder'));
+    set('u-undo-btn', '↩ ' + t('undo'));
     set('u-lbl-cell-items', t('cellItems'));
     set('u-lbl-search', t('lblSearch'));
     set('u-srch-btn', t('srchBtn'));
+    ph('u-srch-input', t('srchPh'));
     set('u-srch-hint', t('searchHint'));
-    const close = $('u-close');
-    if (close) { close.title = t('close'); close.setAttribute('aria-label', t('close')); }
-    const scanInp = $('u-barcode-input');
-    if (scanInp) scanInp.placeholder = t('scanPlaceholder');
-    const srch = $('u-srch-input');
-    if (srch) srch.placeholder = t('srchPh');
-    const hs = $('u-hist-search');
-    if (hs) hs.placeholder = t('histSearch');
+    ph('u-hist-search', t('histSearch'));
+    const qt = $('u-q-theme');
+    if (qt) qt.textContent = S.theme === 'dark' ? '☀️' : '🌙';
+    const ql = $('u-q-lang');
+    if (ql) ql.textContent = LANG.toUpperCase();
   }
 
-  function updateSteps(name) {
-    const order = ['start', 'scan', 'report'];
-    const cur = order.indexOf(name);
-    const modal = $('uzum-inv-modal');
-    if (!modal) return;
-    modal.querySelectorAll('.uz-step').forEach(el => {
-      const idx = order.indexOf(el.dataset.step);
-      el.classList.toggle('done', cur > idx);
-      el.classList.toggle('on', cur === idx);
-    });
+  function confirmRestart() {
+    if (state.totalScannedUnits > 0 && S.confirmReset && !confirm(t('restartConfirm'))) return;
+    resetInventoryState();
+    resetTiming();
+    state.workScreen = 'start';
+    reportFilterText = '';
+    reportFilterSection = 'all';
+    updateBadges();
+    showScreen('start');
+    renderSetup();
   }
 
-  function renderHeadActions(name) {
+  function renderHeadActions(screen) {
     const box = $('u-head-actions');
     if (!box) return;
-    let html = '';
-    if (name === 'scan') {
-      html = `<button type="button" class="uz-btn ghost" id="u-restart-btn">${escHtml(t('restartBtn'))}</button>` +
-             `<button type="button" class="uz-btn pri" id="u-finish-btn">${escHtml(t('finish'))}</button>`;
-    } else if (name === 'report') {
-      html = `<button type="button" class="uz-btn ghost" id="u-back-btn">${escHtml(t('btnBack'))}</button>` +
-             `<button type="button" class="uz-btn" id="u-xlsx-btn">${escHtml(t('btnXlsx'))}</button>` +
-             `<button type="button" class="uz-btn ok" id="u-save-btn" ${state.savedInSession ? 'disabled' : ''}>${escHtml(state.savedInSession ? t('btnSaved') : t('btnSave'))}</button>`;
+    if (screen === 'scan') {
+      box.innerHTML = `<button type="button" class="uz-btn ghost" id="u-act-restart">${escHtml(t('restartBtn'))}</button><button type="button" class="uz-btn pri" id="u-act-finish">${escHtml(t('finish'))} →</button>`;
+      $('u-act-restart').onclick = confirmRestart;
+      $('u-act-finish').onclick = () => showScreen('report');
+    } else if (screen === 'report') {
+      const saveLbl = state.savedInSession ? t('btnSaved') : t('btnSave');
+      box.innerHTML = `<button type="button" class="uz-btn ghost" id="u-act-back">← ${escHtml(t('btnBack'))}</button><button type="button" class="uz-btn ${state.savedInSession ? 'ok' : 'pri'}" id="u-act-save" ${state.savedInSession ? 'disabled' : ''}>${escHtml(saveLbl)}</button>${state.savedInSession ? `<button type="button" class="uz-btn ghost" id="u-act-new">${escHtml(t('restartBtn'))}</button>` : ''}`;
+      $('u-act-back').onclick = () => showScreen('scan');
+      $('u-act-save').onclick = saveAuditPermanently;
+      if ($('u-act-new')) $('u-act-new').onclick = confirmRestart;
+    } else {
+      box.innerHTML = '';
     }
-    box.innerHTML = html;
-    const bind = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
-    bind('u-restart-btn', restartRevision);
-    bind('u-finish-btn', () => showScreen('report'));
-    bind('u-back-btn', () => showScreen('scan'));
-    bind('u-xlsx-btn', exportCurrentXlsx);
-    bind('u-save-btn', saveAuditPermanently);
   }
 
-  function updatePageHead(name) {
+  function updatePageHead(screen) {
     const pvz = state.activePvzName || '—';
-    const map = {
+    const meta = {
       start: [t('setupTitle'), t('setupHint')],
       scan: [t('scanTitle', pvz), t('scanSub')],
       report: [t('reportTitle', pvz), t('reportSub')],
@@ -3812,195 +4927,187 @@
       history: [t('histTitle'), t('histSub')],
       settings: [t('setTitle'), t('setSub')]
     };
-    const pair = map[name] || map.start;
-    $('u-h1').textContent = pair[0];
-    $('u-sub').textContent = pair[1];
+    const [h1, sub] = meta[screen] || meta.start;
+    if ($('u-h1')) $('u-h1').textContent = h1;
+    if ($('u-sub')) $('u-sub').textContent = sub;
+
     const steps = $('u-steps');
-    if (steps) steps.style.display = ['history', 'settings', 'unlisted'].includes(name) ? 'none' : '';
-    updateSteps(name);
-    renderHeadActions(name);
+    const isWork = screen === 'start' || screen === 'scan' || screen === 'report';
+    if (steps) {
+      steps.style.display = isWork ? '' : 'none';
+      const order = ['start', 'scan', 'report'];
+      const curIdx = order.indexOf(screen);
+      steps.querySelectorAll('.uz-step').forEach(el => {
+        const idx = order.indexOf(el.getAttribute('data-step'));
+        el.classList.toggle('on', idx === curIdx);
+        el.classList.toggle('done', idx < curIdx);
+      });
+    }
+
+    const navMap = { start: 'u-tab-new', scan: 'u-tab-new', report: 'u-tab-new', unlisted: 'u-tab-unlisted', history: 'u-tab-history', settings: 'u-tab-settings' };
+    document.querySelectorAll('#uzum-inv-modal .uz-navbtn').forEach(b => b.classList.remove('active'));
+    const act = $(navMap[screen]);
+    if (act) act.classList.add('active');
+
+    renderHeadActions(screen);
   }
 
   function showScreen(name) {
-    if (name === 'start') renderSetup();
-    if (name === 'report') renderReportScreen();
-    if (name === 'unlisted') renderUnlistedScreen();
-    if (name === 'history') renderHistoryScreen($('u-hist-search') ? $('u-hist-search').value : '');
-    if (name === 'settings') renderSettingsScreen();
     state.screen = name;
-    if (['start', 'scan', 'report'].includes(name)) state.workScreen = name;
-    ['start', 'scan', 'report', 'unlisted', 'history', 'settings'].forEach(n => {
-      const el = $(`u-${n}-screen`);
-      if (el) el.style.display = n === name ? '' : 'none';
+    if (name === 'start' || name === 'scan' || name === 'report') state.workScreen = name;
+    const screens = {
+      start: 'u-start-screen',
+      scan: 'u-scan-screen',
+      report: 'u-report-screen',
+      unlisted: 'u-unlisted-screen',
+      history: 'u-history-screen',
+      settings: 'u-settings-screen'
+    };
+    Object.entries(screens).forEach(([k, id]) => {
+      const el = $(id);
+      if (el) el.style.display = k === name ? '' : 'none';
     });
-    $('u-tab-new').classList.toggle('active', ['start', 'scan', 'report'].includes(name));
-    $('u-tab-unlisted').classList.toggle('active', name === 'unlisted');
-    $('u-tab-history').classList.toggle('active', name === 'history');
-    $('u-tab-settings').classList.toggle('active', name === 'settings');
-    updateSidePvz();
     updatePageHead(name);
-    if (name === 'scan') focusScanInput();
-  }
+    updateSidePvz();
 
-  // ---------------------------------------------------------------- flow
-  function restartRevision() {
-    if (state.totalScannedUnits > 0 && !state.savedInSession && S.confirmReset && !confirm(t('restartConfirm'))) return;
-    resetInventoryState();
-    resetTiming();
-    state.workScreen = 'start';
-    showScreen('start');
+    if (name === 'start') renderSetup();
+    else if (name === 'scan') { updateScannerUI(null, null, null, null, false); setTimeout(focusScanInput, 60); }
+    else if (name === 'report') renderReportScreen();
+    else if (name === 'unlisted') { renderUnlistedScreen(); setTimeout(() => { const inp = $('u-srch-input'); if (inp) inp.focus(); }, 60); }
+    else if (name === 'history') renderHistoryScreen($('u-hist-search')?.value || '');
+    else if (name === 'settings') renderSettingsScreen();
+    updateBadges();
   }
 
   async function onLoadClick() {
     if (state.loading) return;
-    if (state.totalScannedUnits > 0 && !state.savedInSession && S.confirmReset && !confirm(t('restartConfirm'))) return;
-    const prog = $('u-progress');
-    if (state.detectStatus !== 'ok') {
-      const ok = await runAutoDetect();
-      if (!ok) return;
-    }
-    const tgErr = await checkTelegramConfig();
-    if (tgErr) {
-      alert(tgErr);
-      return;
-    }
+    if (state.totalScannedUnits > 0 && S.confirmReset && !confirm(t('restartConfirm'))) return;
 
-    state.loading = true;
     const btn = $('u-load-btn');
+    const prog = $('u-progress');
+    state.loading = true;
     btn.disabled = true;
-    btn.textContent = t('loadingBtn');
+    btn.innerHTML = `<span class="uz-spin"></span> ${escHtml(t('loadingBtn'))}`;
+    prog.textContent = '';
+
     try {
+      const tgErr = await checkTelegramConfig();
+      if (tgErr) {
+        prog.textContent = tgErr;
+        showToast(tgErr, 'bad', 5000);
+        return;
+      }
+      if (!state.dpKey) {
+        prog.textContent = t('dpNotFound');
+        return;
+      }
       const probe = await probeDpKey(state.dpKey);
-      if (!probe.ok) throw new Error(t('dpInvalid', state.dpKey));
+      if (!probe.ok) {
+        prog.textContent = t('dpInvalid', state.dpKey);
+        return;
+      }
       const pageCount = readIssueCountStrict();
       if (probe.exact && pageCount != null && probe.total !== pageCount) {
         if (!confirm(t('dpMismatch', pageCount, probe.total))) return;
       }
       await loadInventoryData(state.dpKey, msg => { prog.textContent = msg; });
       startTiming();
-      prog.textContent = '';
+      updateSidePvz();
       showScreen('scan');
-    } catch (err) {
-      prog.textContent = '';
-      alert(err.message);
+      showToast(`${state.activePvzName}: ${state.totalOrdersCount}`, 'ok');
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      prog.textContent = msg;
+      showToast(msg, 'bad', 5000);
     } finally {
       state.loading = false;
+      btn.disabled = state.detectStatus !== 'ok';
       btn.textContent = t('loadBtn');
-      renderSetup();
     }
   }
 
   function openModal() {
+    applySettings();
     refreshLocale(true);
     ensureModal();
+    const modal = $('uzum-inv-modal');
+    modal.style.display = 'flex';
     applyStaticTexts();
-    $('uzum-inv-modal').style.display = 'flex';
-    if (['history', 'settings', 'unlisted'].includes(state.screen)) {
-      showScreen(state.screen);
-    } else if (state.workScreen === 'scan' || state.workScreen === 'report') {
-      showScreen(state.workScreen);
-    } else {
-      showScreen('start');
-      if (!state.detecting) runAutoDetect();
-    }
-    updateBadges();
+    applyModalClasses();
+    updateSidePvz();
+    showScreen(state.screen || 'start');
+    if (state.detectStatus === 'idle') runAutoDetect();
   }
 
-  function closeOnEscape(e) {
-    if (e.key === 'Escape' && isModalOpen()) closeModal();
-    // Ctrl+Z — oxirgi skanni bekor qilish (sozlamada yoqilgan bo'lsa)
-    if (S.hotkeys && isScanningActive() && (e.ctrlKey || e.metaKey) &&
-        !e.shiftKey && e.key.toLowerCase() === 'z' && !isTypingElsewhere()) {
-      e.preventDefault();
-      undoLastScan();
-      focusScanInput();
-    }
-  }
-
-  // ---------------------------------------------------------------- button position
-  let anchorEl = null;
-  let anchorSearchAt = 0;
-  let lastPos = '';
-
-  function getAnchor() {
-    if (anchorEl && anchorEl.isConnected) {
-      const r = anchorEl.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) return anchorEl;
-    }
-    const now = Date.now();
-    if (now - anchorSearchAt < 2000) return null;
-    anchorSearchAt = now;
-    anchorEl = findPvzDropdown();
-    if (anchorEl && anchorEl.getBoundingClientRect().width > 0) return anchorEl;
-    return null;
-  }
-
-  function positionButton() {
-    const btn = $('uzum-inv-btn');
-    if (!btn) return;
-    const anchor = getAnchor();
-    const bw = btn.offsetWidth || 170;
-    const bh = btn.offsetHeight || 38;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left;
-    let top;
-    let show = true;
-
-    if (anchor) {
-      const r = anchor.getBoundingClientRect();
-      if (r.bottom < 0 || r.top > vh) show = false;
-      left = r.left - bw - BTN_GAP;
-      top = r.top + (r.height - bh) / 2;
-      if (left < 8) {
-        left = Math.max(8, Math.min(r.right - bw, vw - bw - 8));
-        top = r.bottom + 8;
-      }
-    } else {
-      left = Math.max(8, vw - 420 - bw);
-      top = 12;
-    }
-
-    const key = `${show}|${Math.round(left)}|${Math.round(top)}`;
-    if (key === lastPos) return;
-    lastPos = key;
-    btn.style.display = show ? '' : 'none';
-    btn.style.left = Math.round(left) + 'px';
-    btn.style.top = Math.round(top) + 'px';
-  }
-
-  function ensureButton() {
+  // ---------------------------------------------------------------- launcher button
+  function mountButton() {
     ensureStyle();
     let btn = $('uzum-inv-btn');
     if (!btn) {
       btn = document.createElement('button');
       btn.id = 'uzum-inv-btn';
       btn.type = 'button';
-      btn.addEventListener('click', openModal);
+      btn.innerHTML = `<span>📦</span><span id="u-btn-label">${escHtml(t('appName'))}</span>`;
+      btn.onclick = openModal;
       document.body.appendChild(btn);
     }
-    const label = `📦 ${t('appName')}`;
-    if (btn.textContent !== label) btn.textContent = label;
+    btn.classList.toggle('uz-light', S.theme === 'light');
+    positionButton();
   }
 
-  // ---------------------------------------------------------------- boot
-  window.__uzumState = state;
+  function positionButton() {
+    const btn = $('uzum-inv-btn');
+    if (!btn) return;
+    const dd = findPvzDropdown();
+    const bw = btn.offsetWidth || 150;
+    if (dd) {
+      const r = dd.getBoundingClientRect();
+      const left = Math.max(12, Math.min(window.innerWidth - bw - 12, r.left - bw - BTN_GAP));
+      const top = Math.max(8, Math.round(r.top + (r.height - btn.offsetHeight) / 2));
+      btn.style.left = `${left}px`;
+      btn.style.top = `${top}px`;
+      btn.style.right = 'auto';
+    } else {
+      btn.style.left = 'auto';
+      btn.style.right = '16px';
+      btn.style.top = '12px';
+    }
+  }
+
+  // ---------------------------------------------------------------- global events & boot
+  document.addEventListener('keydown', e => {
+    if (!isModalOpen()) return;
+    if (e.key === 'Escape') {
+      const lb = $('u-lightbox');
+      if (lb && lb.style.display === 'flex') { closeLightbox(); return; }
+      closeModal();
+      return;
+    }
+    if (S.hotkeys && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && isScanningActive() && !isTypingElsewhere()) {
+      e.preventDefault();
+      undoLastScan();
+      focusScanInput();
+    }
+  });
+
+  setInterval(() => {
+    if (isScanningActive()) updateTimerUI();
+  }, 1000);
+
   applySettings();
   refreshLocale(true);
-  ensureStyle();
-  ensureModal();
-  ensureButton();
-  positionButton();
+  mountButton();
+  updateBadges();
 
-  window.addEventListener('resize', positionButton);
-  window.addEventListener('scroll', positionButton, true);
-  document.addEventListener('keydown', closeOnEscape);
-  setInterval(() => {
-    refreshLocale();
-    ensureButton();
-    positionButton();
-  }, 400);
-  setInterval(() => {
-    if (isModalOpen() && state.screen === 'scan') updateTimerUI();
-  }, 1000);
+  let posTimer = null;
+  const schedulePos = () => {
+    clearTimeout(posTimer);
+    posTimer = setTimeout(positionButton, 120);
+  };
+  window.addEventListener('resize', schedulePos);
+  window.addEventListener('scroll', schedulePos, true);
+  try {
+    const mo = new MutationObserver(schedulePos);
+    mo.observe(document.body, { childList: true, subtree: true });
+  } catch (e) {}
 })();
