@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Uzum Ревизор ПВЗ
 // @namespace    https://dp.uzum.uz/
-// @version      2.3.0
+// @version      2.4.0
 // @description  Ревизия склада ПВЗ Uzum Market v2.3: Obsidian Aurora дизайн (Dark/Light), скрытые Chat ID, экспорт/импорт настроек с токеном, названия и фото товаров в недостачах, авто-определение ПВЗ и ID точки, потоварная инвентаризация, приёмка, возвраты, пересорт, партнёрские заказы (SX/RX), поиск в WMS, история и Excel
 // @author       Хожиев Сухроб
 // @match        https://dp.uzum.uz/*
@@ -16,7 +16,7 @@
   if (window.__uzumInvLoaded) return;
   window.__uzumInvLoaded = true;
 
-  const VERSION = '2.3.0';
+  const VERSION = '2.4.0';
   const API = 'https://api-wms.uzum.uz/de/delivery-point';
   const API_V3 = 'https://api-wms.uzum.uz/de/v3/delivery-point';
   const API_SKU = 'https://api-wms.uzum.uz/or/sku/basic';
@@ -45,7 +45,7 @@
   const DPKEY_RE = /^[A-Za-z0-9_-]{1,40}$/;
   const DP_IN_URL_RE = /[?&](?:deliveryPointKey|dpKey)=([A-Za-z0-9_-]{1,40})/;
   const DP_IN_TEXT_RE = /"(?:deliveryPointKey|dpKey)"\s*:\s*"?([A-Za-z0-9_-]{1,40})"?/g;
-  const PVZ_RE = /\b([A-Za-zА-Яа-яЁё]{2,8}-\d{1,4})\b/;
+  const PVZ_RE = /(?<![\p{L}\p{N}])([A-Za-zА-Яа-яЁё]{2,8}-\d{1,4})(?![\p{L}\p{N}])/u;
   const PARTNER_RE = /^(SX|RX)(?![A-Z])/i;
   const PARTNER_FULL_RE = /^(SX|RX)\d{4,}[A-Z0-9-]*$/i;
   const jwtRegex = /eyJ[a-zA-Z0-9_-]{25,}\.eyJ[a-zA-Z0-9_-]{25,}\.[a-zA-Z0-9_-]{25,}/g;
@@ -344,7 +344,12 @@
     stockLbl: 'Остаток WMS',
     yes: 'Да',
     no: 'Нет',
-    pvzPickBtn: 'Выбрать PVZ из списка',
+    pvzDdPlaceholder: 'Выберите PVZ из списка',
+    pvzCount: n => `Всего PVZ: ${n}`,
+    pvzShown: (a, b) => `Найдено: ${a} из ${b}`,
+    pvzPartial: 'Список загружен не полностью. Нажмите ↻.',
+    pvzRefresh: 'Обновить список',
+    pvzOther: 'Другие',
     pvzPickTitle: 'PVZ аккаунта (из WMS)',
     pvzSearchPh: 'Поиск по названию или ключу',
     pvzPickEmpty: 'Ничего не найдено',
@@ -749,7 +754,12 @@
     stockLbl: 'WMS qoldig\'i',
     yes: 'Ha',
     no: 'Yo\'q',
-    pvzPickBtn: "PVZ ni ro'yxatdan tanlash",
+    pvzDdPlaceholder: "Ro'yxatdan PVZ tanlang",
+    pvzCount: n => `Jami PVZ: ${n}`,
+    pvzShown: (a, b) => `Topildi: ${a} / ${b}`,
+    pvzPartial: "Ro'yxat to'liq yuklanmadi. ↻ tugmasini bosing.",
+    pvzRefresh: "Ro'yxatni yangilash",
+    pvzOther: 'Boshqalar',
     pvzPickTitle: "Hisobdagi PVZlar (WMS dan)",
     pvzSearchPh: "Nomi yoki kalit bo'yicha qidirish",
     pvzPickEmpty: "Hech narsa topilmadi",
@@ -1573,7 +1583,7 @@
       data = await fetchJson(`${API_V3}/orders?page=0&size=1&status=DELIVERED%2CTEMP_DELIVERED&deliveryPointKey=${encodeURIComponent(dpKey)}&sortField=accepted_date&direction=ASC`, headers, 15000, 0);
     } catch (e) {
       if (e && e.isAccessError) throw e;
-      return { ok: false, total: null, exact: false };
+      return { ok: false, total: null, exact: false, status: e && e.status };
     }
     const isList = Array.isArray(data) || (data && Array.isArray(data.content));
     if (!isList) return { ok: false, total: null, exact: false };
@@ -1599,31 +1609,75 @@
   }
 
   const PVZ_LIST_TTL = 5 * 60 * 1000;
+  const PVZ_MAX_PAGES = 500;
+  const pvzCollator = new Intl.Collator(['ru', 'uz'], { numeric: true, sensitivity: 'base' });
 
+  function pvzArrayOf(data) {
+    if (Array.isArray(data)) return data;
+    const v = data && (data.content ?? data.items ?? data.data ?? data.payload);
+    if (Array.isArray(v)) return v;
+    return v && Array.isArray(v.content) ? v.content : [];
+  }
+
+  // Barcha sahifalarni o'qiydi. Server "size" ni kichraytirsa ham davom etadi:
+  // faqat bo'sh/takroriy sahifa yoki server "oxirgi" deganda to'xtaydi.
   async function fetchPvzList(force = false) {
-    if (!force && state.pvzList && Date.now() - state.pvzListAt < PVZ_LIST_TTL) return state.pvzList;
+    if (!force && state.pvzList && !state.pvzPartial && Date.now() - state.pvzListAt < PVZ_LIST_TTL) return state.pvzList;
     const headers = authHeaders();
-    const out = [];
-    for (let page = 0; page < 20; page++) {
-      const data = await fetchJson(`${API_ALL_BASE}?size=100&page=${page}`, headers, 15000, 1);
-      const arr = Array.isArray(data) ? data : ((data && (data.content || data.items || data.data)) || []);
-      arr.forEach(o => {
-        const k = pvzKeyOf(o);
-        if (k) out.push({ dpKey: k, name: pvzNameOf(o) });
-      });
-      const last = Array.isArray(data) ? arr.length < 100 : ((data && data.last === true) || arr.length < 100);
-      if (last || arr.length === 0) break;
-    }
     const seen = new Set();
     const list = [];
-    out.forEach(x => {
-      if (seen.has(x.dpKey)) return;
-      seen.add(x.dpKey);
-      list.push(x);
-    });
+    let partial = false;
+    let skipped = 0;
+    let page = 0;
+    for (; page < PVZ_MAX_PAGES; page++) {
+      let data;
+      try {
+        data = await fetchJson(`${API_ALL_BASE}?size=100&page=${page}`, headers, 15000, 2);
+      } catch (e) {
+        if (page === 0) throw e;
+        partial = true;
+        break;
+      }
+      const arr = pvzArrayOf(data);
+      let added = 0;
+      arr.forEach(o => {
+        const k = pvzKeyOf(o);
+        if (!k) { skipped++; return; }
+        if (seen.has(k)) return;
+        seen.add(k);
+        list.push({ dpKey: k, name: pvzNameOf(o) });
+        added++;
+      });
+      if (!arr.length || !added) break;
+      const totalPages = data.totalPages ?? data.page?.totalPages;
+      if (data.last === true || (typeof totalPages === 'number' && page + 1 >= totalPages)) break;
+    }
+    if (page >= PVZ_MAX_PAGES) partial = true;
+    list.sort((a, b) => pvzCollator.compare(a.name || a.dpKey, b.name || b.dpKey));
+    console.info(`[uzum-inv] PVZ: ${list.length}, sahifalar: ${page + 1}, kalitsiz: ${skipped}${partial ? ', TO\'LIQ EMAS' : ''}`);
     state.pvzList = list;
     state.pvzListAt = Date.now();
+    state.pvzPartial = partial;
     return list;
+  }
+
+  // Sahifa tepasidagi matndan ro'yxatdagi nomni qidiradi (istalgan formatdagi nom uchun)
+  function matchPvzOnPage(list) {
+    const texts = [];
+    for (const el of document.querySelectorAll('header *, nav *, div, button, span')) {
+      if (insideOurUi(el) || el.children.length > 2) continue;
+      const r = el.getBoundingClientRect();
+      if (r.top < 0 || r.top > 80) continue;
+      const text = (el.textContent || '').trim();
+      if (text && text.length <= 60) texts.push(text);
+    }
+    const found = list.filter(p => {
+      if (!p.name || p.name.length < 3) return false;
+      const esc = p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?<![\\p{L}\\p{N}-])${esc}(?![\\p{L}\\p{N}-])`, 'iu');
+      return texts.some(tx => re.test(tx));
+    });
+    return found.length === 1 ? found[0] : null;
   }
 
   async function runAutoDetect() {
@@ -1646,12 +1700,13 @@
         list = [];
       }
       const pageCount = readIssueCountStrict();
-      const byName = pvz ? list.find(p => normPvzName(p.name) === normPvzName(pvz)) : null;
+      const byName = (pvz ? list.find(p => normPvzName(p.name) === normPvzName(pvz)) : null) || matchPvzOnPage(list);
+      if (byName) errText = '';
       if (byName && (await probeDpKey(byName.dpKey)).ok) {
         best = { key: byName.dpKey, name: byName.name || pvz, source: 'list' };
       }
       if (!best) {
-        const cands = collectDpKeyCandidates().filter(k => !list.length || list.some(p => p.dpKey === k));
+        const cands = collectDpKeyCandidates().filter(k => !list.length || state.pvzPartial || list.some(p => p.dpKey === k));
         let top = null;
         for (const k of cands) {
           const r = await probeDpKey(k);
@@ -1682,7 +1737,7 @@
   }
 
   async function selectPvzManually(item) {
-    if (!item || !item.dpKey) return false;
+    if (!item || !item.dpKey || state.detecting || state.detectStatus === 'busy') return false;
     state.detectStatus = 'busy';
     state.detectError = '';
     renderSetup();
@@ -1690,11 +1745,11 @@
     try {
       r = await probeDpKey(item.dpKey);
     } catch (e) {
-      r = { ok: false };
+      r = { ok: false, status: e && e.status };
     }
     if (!r.ok) {
       state.detectStatus = 'fail';
-      state.detectError = t('pvzPickBad');
+      state.detectError = t('pvzPickBad') + (r.status ? ` (HTTP ${r.status})` : '');
       renderSetup();
       return false;
     }
@@ -1710,57 +1765,119 @@
     return true;
   }
 
-  function openPvzPicker() {
+  let pvzShown = [];
+  let pvzCursor = -1;
+
+  function isPvzPickerOpen() {
     const p = $('u-pvz-picker');
-    if (!p) return;
-    p.style.display = '';
-    loadPvzListForPicker();
+    return !!p && p.style.display !== 'none';
+  }
+
+  function setPvzExpanded(open) {
+    const p = $('u-pvz-picker');
+    const b = $('u-pick-btn');
+    if (p) p.style.display = open ? '' : 'none';
+    if (b) b.setAttribute('aria-expanded', String(open));
+  }
+
+  async function openPvzPicker() {
+    if (!$('u-pvz-picker')) return;
+    setPvzExpanded(true);
+    const q = $('u-picker-q');
+    q.value = '';
+    await loadPvzListForPicker();
+    if (!isPvzPickerOpen() || state.screen !== 'start') return;
+    q.focus({ preventScroll: true });
+    const box = $('u-picker-list');
+    const cur = box.querySelector('.uz-pvzitem.on');
+    if (cur) box.scrollTop += cur.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 2;
+    $('u-pvz-dd').scrollIntoView({ block: 'start' });
   }
 
   function closePvzPicker() {
-    const p = $('u-pvz-picker');
-    if (p) p.style.display = 'none';
+    setPvzExpanded(false);
   }
 
   function togglePvzPicker() {
-    const p = $('u-pvz-picker');
-    if (!p) return;
-    if (p.style.display === 'none') openPvzPicker();
-    else closePvzPicker();
+    if (isPvzPickerOpen()) closePvzPicker();
+    else openPvzPicker();
   }
 
-  async function loadPvzListForPicker() {
+  async function loadPvzListForPicker(force = false) {
     const box = $('u-picker-list');
     if (!box) return;
-    if (!state.pvzList) {
+    if (force || !state.pvzList || state.pvzPartial) {
       box.innerHTML = `<div class="uz-none"><span class="uz-spin"></span> ${escHtml(t('pvzPickLoad'))}</div>`;
+      $('u-picker-foot').textContent = '';
       try {
-        await fetchPvzList();
+        await fetchPvzList(force);
       } catch (e) {
         box.innerHTML = `<div class="uz-empty">${escHtml(t('pvzPickFail'))}</div>`;
         return;
       }
     }
-    renderPvzPicker($('u-picker-q') ? $('u-picker-q').value : '');
+    renderPvzPicker($('u-picker-q').value);
+  }
+
+  function pvzGroupOf(p) {
+    const m = String(p.name || '').match(/^\p{L}+/u);
+    return m ? m[0].toUpperCase() : '';
   }
 
   function renderPvzPicker(q) {
     const box = $('u-picker-list');
+    const foot = $('u-picker-foot');
     if (!box || !state.pvzList) return;
     const needle = String(q || '').trim().toLowerCase();
-    const items = state.pvzList
-      .filter(p => !needle || String(p.name || '').toLowerCase().includes(needle) || p.dpKey.toLowerCase().includes(needle))
-      .slice(0, 100);
-    if (!items.length) {
-      box.innerHTML = `<div class="uz-empty">${escHtml(t('pvzPickEmpty'))}</div>`;
-      return;
-    }
-    box.innerHTML = items.map((p, i) =>
-      `<button type="button" class="uz-pvzitem${p.dpKey === state.dpKey ? ' on' : ''}" data-i="${i}"><b>${escHtml(p.name || t('noName'))}</b><small>${escHtml(p.dpKey)}</small></button>`
-    ).join('');
-    box.querySelectorAll('.uz-pvzitem').forEach(btn => {
-      btn.onclick = () => selectPvzManually(items[Number(btn.getAttribute('data-i'))]);
+    const loose = normPvzName(needle);
+    const groups = new Map();
+    state.pvzList
+      .filter(p => !needle || p.name.toLowerCase().includes(needle) || p.dpKey.toLowerCase().includes(needle) || (loose && normPvzName(p.name).includes(loose)))
+      .forEach(p => {
+        const g = pvzGroupOf(p);
+        if (!groups.has(g)) groups.set(g, []);
+        groups.get(g).push(p);
+      });
+    const keys = [...groups.keys()].sort((a, b) => (!a) - (!b) || pvzCollator.compare(a, b));
+
+    pvzShown = [];
+    let html = '';
+    keys.forEach(g => {
+      const items = groups.get(g);
+      html += `<div class="uz-dd-grp" role="presentation"><span>${escHtml(g || t('pvzOther'))}</span><span>${items.length}</span></div>`;
+      items.forEach(p => {
+        const on = p.dpKey === state.dpKey;
+        html += `<button type="button" role="option" aria-selected="${on}" tabindex="-1" class="uz-pvzitem${on ? ' on' : ''}" data-i="${pvzShown.length}"><b>${escHtml(p.name || t('noName'))}</b><small>${escHtml(p.dpKey)}</small></button>`;
+        pvzShown.push(p);
+      });
     });
+    box.innerHTML = html || `<div class="uz-empty">${escHtml(t('pvzPickEmpty'))}</div>`;
+    box.scrollTop = 0;
+    pvzCursor = needle && pvzShown.length ? 0 : -1;
+    highlightPvz();
+    const count = needle ? t('pvzShown', pvzShown.length, state.pvzList.length) : t('pvzCount', state.pvzList.length);
+    foot.textContent = state.pvzPartial ? `${count} · ${t('pvzPartial')}` : count;
+  }
+
+  function highlightPvz() {
+    const box = $('u-picker-list');
+    if (!box) return;
+    box.querySelectorAll('.uz-pvzitem').forEach(el => el.classList.toggle('cur', Number(el.getAttribute('data-i')) === pvzCursor));
+  }
+
+  function onPvzKeydown(e) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!pvzShown.length) return;
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      pvzCursor = pvzCursor < 0 ? (step > 0 ? 0 : pvzShown.length - 1) : (pvzCursor + step + pvzShown.length) % pvzShown.length;
+      highlightPvz();
+      const cur = $('u-picker-list').querySelector('.uz-pvzitem.cur');
+      if (cur) cur.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (pvzShown[pvzCursor]) selectPvzManually(pvzShown[pvzCursor]);
+    }
   }
 
   // ---------------------------------------------------------------- work timing
@@ -1872,6 +1989,7 @@
     skuMissingCache: new Set(),
     pvzList: null,
     pvzListAt: 0,
+    pvzPartial: false,
     pvzSource: '',
     deliveredIndex: null,
     acceptanceIndex: null,
@@ -3636,15 +3754,26 @@
 #uzum-inv-modal .uz-tg-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end}
 #uzum-inv-modal .uz-tg-st{font-size:12px;font-weight:750;padding:4px 10px;border-radius:8px;color:var(--c,var(--muted));background:var(--cs,var(--surface-2));border:1px solid color-mix(in srgb,var(--c,var(--muted)) 25%,transparent)}
 
-#uzum-inv-modal .uz-picker{margin-top:16px;padding:16px;border-radius:18px;background:var(--surface-2);border:1px solid var(--line-2);animation:uzPopIn .2s ease both}
-#uzum-inv-modal .uz-picker-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
-#uzum-inv-modal .uz-picker-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;max-height:320px;overflow:auto;margin-top:12px;padding:2px}
-#uzum-inv-modal .uz-pvzitem{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px 14px;border-radius:13px;border:1px solid var(--line);background:var(--surface);color:var(--text);text-align:left;cursor:pointer;transition:all .15s ease}
-#uzum-inv-modal .uz-pvzitem:hover{border-color:var(--accent);transform:translateY(-1px)}
-#uzum-inv-modal .uz-pvzitem.on{border-color:var(--primary);background:color-mix(in srgb,var(--primary) 13%,var(--surface));padding-right:34px}
-#uzum-inv-modal .uz-pvzitem.on::after{content:"✓";position:absolute;top:11px;right:13px;font-size:13px;font-weight:900;color:var(--accent)}
-#uzum-inv-modal .uz-pvzitem b{font-size:13.5px;font-weight:800;word-break:break-word}
-#uzum-inv-modal .uz-pvzitem small{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:var(--muted)}
+#uzum-inv-modal .uz-dd{display:flex;flex-direction:column;gap:6px;margin-top:14px}
+#uzum-inv-modal .uz-dd-btn{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:52px;padding:8px 16px;border-radius:14px;border:1px solid var(--line-2);background:var(--surface-2);color:var(--text);text-align:left;cursor:pointer;transition:border-color .15s,box-shadow .15s}
+#uzum-inv-modal .uz-dd-btn:not(:disabled):hover,#uzum-inv-modal .uz-dd-btn[aria-expanded="true"]{border-color:var(--primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 18%,transparent)}
+#uzum-inv-modal .uz-dd-btn:disabled{opacity:.55;cursor:default}
+#uzum-inv-modal .uz-dd-val{display:flex;flex-direction:column;min-width:0}
+#uzum-inv-modal .uz-dd-val b{font-size:14.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#uzum-inv-modal .uz-dd-val small{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:var(--muted)}
+#uzum-inv-modal .uz-dd-arrow{color:var(--muted);transition:transform .18s ease}
+#uzum-inv-modal .uz-dd-btn[aria-expanded="true"] .uz-dd-arrow{transform:rotate(180deg)}
+#uzum-inv-modal .uz-picker{padding:10px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line-2);animation:uzPopIn .16s ease both}
+#uzum-inv-modal .uz-dd-tools{display:flex;gap:8px}
+#uzum-inv-modal .uz-dd-tools .uz-scan{min-height:44px;font-size:14px}
+#uzum-inv-modal .uz-picker-list{max-height:300px;overflow:auto;margin-top:8px;border-radius:12px;background:var(--surface);border:1px solid var(--line)}
+#uzum-inv-modal .uz-dd-grp{position:sticky;top:0;z-index:1;display:flex;justify-content:space-between;padding:6px 14px;background:var(--surface-3);font-size:10.5px;font-weight:800;letter-spacing:.7px;color:var(--muted)}
+#uzum-inv-modal .uz-pvzitem{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:10px 14px;scroll-margin-top:28px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--text);text-align:left;cursor:pointer}
+#uzum-inv-modal .uz-pvzitem:hover,#uzum-inv-modal .uz-pvzitem.cur{background:color-mix(in srgb,var(--primary) 14%,transparent)}
+#uzum-inv-modal .uz-pvzitem.on b{color:var(--primary)}
+#uzum-inv-modal .uz-pvzitem.on b::before{content:"✓ "}
+#uzum-inv-modal .uz-pvzitem b{font-size:13.5px;font-weight:750;min-width:0;word-break:break-word}
+#uzum-inv-modal .uz-pvzitem small{flex-shrink:0;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:var(--muted)}
 
 #uzum-inv-modal .uz-toasts{position:fixed;right:26px;bottom:26px;z-index:1000010;display:flex;flex-direction:column;gap:8px;max-width:min(380px,90vw);pointer-events:none}
 #uzum-inv-modal .uz-toast{padding:12px 17px;border-radius:14px;font-size:13px;font-weight:750;color:#fff;background:color-mix(in srgb,var(--c,var(--primary)) 86%,#060a14);border:1px solid rgba(255,255,255,.18);box-shadow:0 14px 34px rgba(0,0,0,.42);backdrop-filter:blur(8px);animation:uzToastIn .24s cubic-bezier(.22,1,.36,1) both}
@@ -3707,7 +3836,6 @@
   #uzum-inv-modal .uz-setctl{width:100%;justify-content:flex-start}
   #uzum-inv-modal .uz-setic{width:34px;height:34px;font-size:15px}
   #uzum-inv-modal .uz-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
-  #uzum-inv-modal .uz-picker-list{grid-template-columns:minmax(0,1fr)}
 }
 `;
 
@@ -3899,6 +4027,10 @@
       adm.style.display = 'none';
       adm.innerHTML = '';
     }
+    const picked = !!state.dpKey;
+    $('u-dd-name').textContent = picked ? state.activePvzName : t('pvzDdPlaceholder');
+    $('u-dd-key').textContent = picked ? state.dpKey : '';
+    $('u-pick-btn').disabled = state.detecting || ds === 'busy' || state.loading;
     $('u-load-btn').disabled = ds !== 'ok' || state.loading;
     $('u-detect-btn').disabled = state.detecting;
   }
@@ -4704,17 +4836,26 @@
                 </div>
                 <div id="u-detect-status" class="uz-dpst s-mut"></div>
                 <div id="u-admin" class="uz-admin" style="display:none"></div>
+                <div id="u-pvz-dd" class="uz-dd">
+                  <span class="uz-lbl" id="u-picker-title"></span>
+                  <button type="button" id="u-pick-btn" class="uz-dd-btn" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="uz-dd-val"><b id="u-dd-name"></b><small id="u-dd-key"></small></span>
+                    <span class="uz-dd-arrow" aria-hidden="true">▾</span>
+                  </button>
+                  <div id="u-pvz-picker" class="uz-picker" style="display:none">
+                    <div class="uz-dd-tools">
+                      <input type="search" id="u-picker-q" class="uz-scan" autocomplete="off" spellcheck="false">
+                      <button type="button" id="u-picker-refresh" class="uz-btn">↻</button>
+                    </div>
+                    <div id="u-picker-list" class="uz-picker-list" role="listbox"></div>
+                    <div id="u-picker-foot" class="uz-note"></div>
+                  </div>
+                </div>
                 <div class="uz-setup-acts">
                   <button type="button" id="u-detect-btn" class="uz-btn ghost"></button>
-                  <button type="button" id="u-pick-btn" class="uz-btn"></button>
                   <button type="button" id="u-load-btn" class="uz-btn pri big" disabled></button>
                 </div>
                 <div id="u-progress" class="uz-prog"></div>
-                <section id="u-pvz-picker" class="uz-picker" style="display:none">
-                  <div class="uz-picker-h"><span class="uz-lbl" id="u-picker-title"></span><button type="button" class="uz-x" id="u-picker-close">✕</button></div>
-                  <input type="search" id="u-picker-q" class="uz-scan" autocomplete="off" spellcheck="false">
-                  <div id="u-picker-list" class="uz-picker-list"></div>
-                </section>
               </div>
             </section>
 
@@ -4789,6 +4930,7 @@
     modal.addEventListener('pointerdown', () => markActivity(), true);
     modal.addEventListener('click', e => {
       if (e.target === modal) { closeModal(); return; }
+      if (e.target.closest && !e.target.closest('#u-pvz-dd')) closePvzPicker();
       const zoomEl = e.target.closest && e.target.closest('[data-zoom]');
       if (zoomEl) {
         openLightbox(zoomEl.getAttribute('data-zoom'), zoomEl.getAttribute('data-zoom-t'), zoomEl.getAttribute('data-zoom-s'));
@@ -4829,8 +4971,13 @@
     $('u-hist-search').oninput = e => renderHistoryScreen(e.target.value);
     $('u-detect-btn').onclick = () => runAutoDetect();
     $('u-pick-btn').onclick = togglePvzPicker;
-    $('u-picker-close').onclick = closePvzPicker;
     $('u-picker-q').oninput = e => renderPvzPicker(e.target.value);
+    $('u-picker-q').addEventListener('keydown', onPvzKeydown);
+    $('u-picker-refresh').onclick = () => loadPvzListForPicker(true);
+    $('u-picker-list').onclick = e => {
+      const item = e.target.closest('.uz-pvzitem');
+      if (item) selectPvzManually(pvzShown[Number(item.getAttribute('data-i'))]);
+    };
     $('u-load-btn').onclick = onLoadClick;
     $('u-undo-btn').onclick = () => { undoLastScan(); focusScanInput(); };
     $('u-srch-btn').onclick = () => runManualSearch($('u-srch-input').value);
@@ -4874,10 +5021,12 @@
     set('u-li-orders', t('infoOrders'));
     set('u-li-tg', t('infoTg'));
     set('u-detect-btn', t('detectBtn'));
-    set('u-pick-btn', t('pvzPickBtn'));
     if (!state.loading) set('u-load-btn', t('loadBtn'));
     set('u-picker-title', t('pvzPickTitle'));
     ph('u-picker-q', t('pvzSearchPh'));
+    const rf = $('u-picker-refresh');
+    if (rf) rf.title = t('pvzRefresh');
+    if (isPvzPickerOpen()) renderPvzPicker($('u-picker-q').value);
     set('u-lbl-stat-orders', t('statOrders'));
     set('u-lbl-stat-plan', t('statPlan'));
     set('u-lbl-stat-scanned', t('statScanned'));
@@ -5112,6 +5261,12 @@
     if (e.key === 'Escape') {
       const lb = $('u-lightbox');
       if (lb && lb.style.display === 'flex') { closeLightbox(); return; }
+      if (state.screen === 'start' && isPvzPickerOpen()) {
+        e.preventDefault();
+        closePvzPicker();
+        $('u-pick-btn').focus();
+        return;
+      }
       closeModal();
       return;
     }
